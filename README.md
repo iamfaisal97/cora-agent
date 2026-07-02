@@ -1,2 +1,2 @@
-# contract-agent
+# cora-agent
 agentic ai access for the university contract datbase
