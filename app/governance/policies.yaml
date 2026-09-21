@@ -1,0 +1,33 @@
+# CORA Governance — Access-Scope Policy-as-Code
+# Role → department scope + maximum sensitivity tier.
+#
+# department_scope:
+#   own   → the user's own department only (user_context.department)
+#   broad → the explicit accessible_departments list below
+#   all   → unrestricted (represented downstream by the sentinel ["*"])
+#
+# max_sensitivity must be one of app.core.types.SensitivityLevel:
+#   public < internal < confidential < restricted
+#
+# Edit this file to change access rules — no application code changes required.
+
+roles:
+  faculty:
+    department_scope: own
+    max_sensitivity: internal
+  research_services:
+    department_scope: broad
+    accessible_departments: [Research, Legal, Finance, Procurement]
+    max_sensitivity: confidential
+  procurement:
+    department_scope: broad
+    accessible_departments: [Procurement, Finance]
+    max_sensitivity: confidential
+  legal:
+    department_scope: all
+    max_sensitivity: restricted
+
+# Applied when a user has no role matching the table above.
+default:
+  department_scope: own
+  max_sensitivity: public

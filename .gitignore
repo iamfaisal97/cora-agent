@@ -1,0 +1,113 @@
+# -----------------------------------------------------------------------------
+# Secrets and machine-local configuration
+# -----------------------------------------------------------------------------
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
+.envrc
+.direnv/
+
+# Private keys, certificates, and local credential material
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+secrets/
+.secrets/
+
+# Local agent/editor state (project instructions such as AGENTS.md stay tracked)
+.codex/
+.agents/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# -----------------------------------------------------------------------------
+# Python
+# -----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+build/
+dist/
+wheels/
+*.egg-info/
+
+# -----------------------------------------------------------------------------
+# Node.js / Next.js
+# -----------------------------------------------------------------------------
+**/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.turbo/
+frontend/.vercel/
+frontend/coverage/
+frontend/tsconfig.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# -----------------------------------------------------------------------------
+# Local databases, exports, logs, and runtime state
+# -----------------------------------------------------------------------------
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.backup
+*.sql.gz
+*.log
+/logs/
+/runtime/
+/tmp/
+/.tmp/
+
+# User uploads and generated artifacts must never enter source control
+/uploads/
+/artifacts/
+/checkpoints/
+/exports/
+/audit-anchors/
+/audit-archives/
+
+# Local datasets. Keep ingestion code and migrations, not source contract data.
+/master_clauses.csv
+/data/
+/datasets/
+
+# Notebook and browser-test output
+.ipynb_checkpoints/
+frontend/playwright-report/
+frontend/test-results/
+
+# Local command/history scratch files may contain credentials or tokens
+commands.txt
+*.history
+
+# -----------------------------------------------------------------------------
+# Operating-system files
+# -----------------------------------------------------------------------------
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini

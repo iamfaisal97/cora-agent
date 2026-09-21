@@ -1,0 +1,16 @@
+# Canonical identity attributes recognized by Planner and policy compilation.
+# This is vocabulary, not authorization policy. Authorization comes only from
+# the immutable active policy selected by Governance.
+departments:
+  - Finance
+  - Human Resources
+  - Legal
+  - Procurement
+  - Research
+
+roles:
+  - faculty
+  - legal
+  - procurement
+  - research_services
+
