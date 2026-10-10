@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -10,6 +11,8 @@ import pytest
 from app.evidence.assembler import EvidenceAssembler
 from app.graph.nodes.writer import (
     _generate_writer_response,
+    _materialize_writer_output,
+    _normalize_writer_citations,
     _validate_writer_output,
 )
 from app.retrieval.models import ContractClauseRecord
@@ -41,12 +44,18 @@ async def test_live_writer_gateway_returns_grounded_structured_output():
     )
     package = EvidenceAssembler().assemble([record])
 
-    output = await _generate_writer_response(
+    generated = await _generate_writer_response(
         "What notice is required to terminate the synthetic agreement?",
         package,
     )
+    # Same path as the Writer node: structured claims are rendered by the
+    # application, and gateway citation encodings are normalized, before
+    # citation validation.
+    output, _render_contract = _materialize_writer_output(generated, package)
+    output = _normalize_writer_citations(output, package)
 
     citations = _validate_writer_output(output, package)
     assert output.evidence_sufficient is True
     assert citations == ("[doc_synthetic-doc_clause_1]",)
-    assert "30 days" in output.draft_response
+    # "30 days", "30-day" or "30\u2011day" (non-breaking hyphen) are all correct.
+    assert re.search(r"\b30[\s\-\u2011]days?\b", output.draft_response)
