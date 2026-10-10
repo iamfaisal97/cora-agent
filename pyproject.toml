@@ -26,6 +26,8 @@ dependencies = [
     "langchain==1.4.0",
     "cryptography>=49.0.0",
     "pypdf>=6.0.0,<7.0.0",
+    "python-multipart>=0.0.20",
+    "argon2-cffi>=25.1.0",
 ]
 
 [project.optional-dependencies]
@@ -53,4 +55,5 @@ markers = [
     "langfuse_integration: opt-in tests requiring a configured live Langfuse project",
     "audit_integration: opt-in tests requiring a separately configured audit PostgreSQL database",
     "policy_integration: opt-in tests requiring the provisioned cora_policy PostgreSQL schema",
+    "application_integration: opt-in tests requiring the provisioned cora_app PostgreSQL database",
 ]

@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "tw-shimmer";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -179,4 +180,132 @@
 
 :focus-visible {
   box-shadow: none;
+}
+
+/*
+ * Chat answer typography.
+ * Tailwind's preflight resets headings, lists and tables to plain text, and
+ * MarkdownText renders with only the "aui-md" class, so every answer's
+ * headings, bullets, numbered sources and tables need explicit styles here.
+ */
+.aui-md {
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.aui-md > :first-child {
+  margin-top: 0;
+}
+.aui-md > :last-child {
+  margin-bottom: 0;
+}
+.aui-md h1,
+.aui-md h2,
+.aui-md h3 {
+  font-weight: 600;
+  line-height: 1.3;
+}
+.aui-md h1 {
+  font-size: 1.35rem;
+  margin: 1.4em 0 0.6em;
+}
+.aui-md h2 {
+  font-size: 1.15rem;
+  margin: 1.3em 0 0.5em;
+}
+/* CORA uses h3 for the trailing "Sources" block: set it apart and quieter. */
+.aui-md h3 {
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+  margin: 1.6em 0 0.5em;
+  padding-top: 1em;
+  border-top: 1px solid var(--border);
+}
+.aui-md h3 + ol,
+.aui-md h3 + ul {
+  font-size: 0.9rem;
+  color: var(--muted-foreground);
+}
+.aui-md p {
+  margin: 0.6em 0;
+}
+.aui-md ul,
+.aui-md ol {
+  margin: 0.6em 0;
+  padding-left: 1.4em;
+}
+.aui-md ul {
+  list-style: disc;
+}
+.aui-md ol {
+  list-style: decimal;
+}
+.aui-md ul ul,
+.aui-md ol ul {
+  list-style: circle;
+  margin: 0.3em 0;
+}
+.aui-md li {
+  margin: 0.35em 0;
+  padding-left: 0.2em;
+}
+.aui-md li::marker {
+  color: var(--muted-foreground);
+}
+.aui-md strong {
+  font-weight: 600;
+}
+.aui-md a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.aui-md code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.9em;
+  padding: 0.1em 0.35em;
+  border-radius: 0.3em;
+  background: var(--muted);
+}
+.aui-md pre {
+  margin: 0.8em 0;
+  padding: 0.8em 1em;
+  overflow-x: auto;
+  border-radius: 0.5em;
+  background: var(--muted);
+}
+.aui-md pre code {
+  padding: 0;
+  background: transparent;
+}
+.aui-md blockquote {
+  margin: 0.8em 0;
+  padding-left: 1em;
+  border-left: 3px solid var(--border);
+  color: var(--muted-foreground);
+}
+.aui-md hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1.2em 0;
+}
+/* Tables scroll horizontally instead of breaking narrow layouts. */
+.aui-md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-size: 0.93em;
+}
+.aui-md th,
+.aui-md td {
+  border: 1px solid var(--border);
+  padding: 0.45em 0.75em;
+  text-align: left;
+  vertical-align: top;
+}
+.aui-md th {
+  background: var(--muted);
+  font-weight: 600;
 }

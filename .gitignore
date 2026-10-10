@@ -111,3 +111,8 @@ commands.txt
 ._*
 Thumbs.db
 Desktop.ini
+
+# Deployment secrets and data exports
+deploy/dumps/
+deploy/backend.env
+deploy/.env

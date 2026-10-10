@@ -1,0 +1,15 @@
+# Keep the backend image small and free of secrets/data.
+.git
+.venv
+frontend
+node_modules
+tmp
+deploy/dumps
+**/__pycache__
+**/.pytest_cache
+.env
+.env.*
+!.env.example
+deploy/backend.env
+deploy/.env
+master_clauses.csv

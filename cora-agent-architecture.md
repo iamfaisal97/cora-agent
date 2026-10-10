@@ -485,6 +485,42 @@ Possible actions:
 
 This layer significantly improves institutional trustworthiness. 
 
+### **Implemented Critic Design**
+
+The Critic is a layered claim-level verifier rather than a single free-form
+judgement. The Writer's structured output is already segmented into facts, each
+with the citations shown beside it, and the Writer hands these claims to the
+Critic. Verification then proceeds in three layers:
+
+1. **Deterministic screens (no model call):** authorization and Governance
+   prerequisites, exact citation integrity, the risk-based independent-document
+   threshold, legal-advice phrasing, internal prompt or governance vocabulary,
+   and identifiers (e-mail or account numbers) not present in the cited
+   evidence. A numeric-consistency pass lists values in a claim that do not
+   occur verbatim in its cited excerpts; this is a hint to the verifier, not a
+   verdict, because the same date or amount may legitimately appear in another
+   format.
+2. **Claim verifier (one batched model call, structured output):** each claim
+   is judged only against the excerpts it cites and receives one of
+   `supported`, `partially_supported`, `unsupported`, `contradicted` or
+   `unverifiable`, with a one-sentence reason. Claims the model skips are
+   treated as unverifiable. The same call flags legal advice and leakage of
+   details absent from the evidence.
+3. **Decision policy (application code):** the findings and the request's risk
+   level are mapped onto the actions above. All claims supported → approve and
+   seal; contradicted, partially supported or unsupported claims → request
+   revision with claim-specific instructions; nothing supported and nothing
+   contradicted → trigger additional retrieval; unverifiable claims at High or
+   Critical risk → escalate; legal advice or leakage → block. The model never
+   chooses the action. Corrective loops remain bounded, and where no reviewer
+   works the human-review queue an escalation is answered as a safe block.
+
+Per-claim verdicts are carried inside the sealed Critic verdict, stored with the
+audit artifact and exported as typed telemetry counts, so a reviewer can see
+which claim was judged how and the evaluation chapter can report grounding and
+hallucination rates per claim rather than per answer. Legacy prose drafts
+receive the earlier whole-draft review.
+
 ## **Audit and Observability** 
 
 The platform maintains full execution traceability. 
