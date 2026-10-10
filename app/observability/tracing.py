@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -17,7 +18,6 @@ from app.observability.models import TelemetryComponent, TraceMetadata
 
 # Import Langfuse only after Settings has loaded the environment configuration.
 from langfuse import Langfuse, propagate_attributes
-from langfuse.langchain import CallbackHandler
 from langfuse.types import (
     MaskOtelSpansParams,
     MaskOtelSpansResult,
@@ -109,8 +109,37 @@ _SAFE_MASK_KEYS = frozenset(TraceMetadata.model_fields) | frozenset(
 )
 
 
+def content_capture_enabled() -> bool:
+    """Whether traces may carry readable content (never in production)."""
+    return (
+        settings.LANGFUSE_TRACING_ENABLED
+        and settings.LANGFUSE_CONTENT_CAPTURE == "full"
+        and settings.ENVIRONMENT != "production"
+    )
+
+
+_CONTENT_TEXT_LIMIT = 4_000
+_CONTENT_LIST_LIMIT = 25
+
+
+def bounded_content(value: Any) -> Any:
+    """Trim readable trace content so one span cannot carry whole documents."""
+    if isinstance(value, str):
+        return value if len(value) <= _CONTENT_TEXT_LIMIT else value[:_CONTENT_TEXT_LIMIT] + " …"
+    if isinstance(value, Mapping):
+        return {str(k): bounded_content(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        items = [bounded_content(v) for v in list(value)[:_CONTENT_LIST_LIMIT]]
+        if len(value) > _CONTENT_LIST_LIMIT:
+            items.append(f"… {len(value) - _CONTENT_LIST_LIMIT} more")
+        return items
+    return value
+
+
 def _mask_langfuse_data(*, data: Any) -> Any:
     """Preserve only explicitly allowlisted telemetry dictionaries at capture time."""
+    if content_capture_enabled():
+        return data
     if data is None:
         return None
     if isinstance(data, Mapping) and all(
@@ -152,8 +181,35 @@ def trace_metadata(
         return TraceMetadata(component=component)
 
 
+# Never exported, whatever the content-capture mode: credentials are not
+# content a developer needs to read, and one leaked key outlives any demo.
+_CREDENTIAL_ATTRIBUTE_KEYS = frozenset(
+    {"http.request.header.authorization", "http.request.header.cookie"}
+)
+_CREDENTIAL_ATTRIBUTE_PREFIXES = ("http.request.header.", "http.response.header.")
+
+
+def _strip_credentials(params: MaskOtelSpansParams) -> MaskOtelSpansResult:
+    patches = {}
+    for identifier, span in params.spans.items():
+        delete = sorted(
+            key
+            for key in span.attributes
+            if key in _CREDENTIAL_ATTRIBUTE_KEYS
+            or key.startswith(_CREDENTIAL_ATTRIBUTE_PREFIXES)
+        )
+        if delete:
+            patches[identifier] = OtelSpanPatch(
+                delete_attributes=tuple(delete),
+                set_attributes={"cora.telemetry.credentials_redacted": True},
+            )
+    return MaskOtelSpansResult(span_patches=patches)
+
+
 def _mask_otel_spans(*, params: MaskOtelSpansParams) -> MaskOtelSpansResult:
     """Remove institutional content from every span immediately before export."""
+    if content_capture_enabled():
+        return _strip_credentials(params)
     patches = {}
     for identifier, span in params.spans.items():
         preserve_safe_root_io = span.name == _TRACE_NAME
@@ -213,6 +269,33 @@ def initialize_tracing() -> None:
         logger.exception("Langfuse initialization failed; application work will continue")
 
 
+def private_trace_url(application_trace_id: object) -> str | None:
+    """Return the authenticated project URL without changing trace visibility."""
+    if not settings.LANGFUSE_TRACING_ENABLED:
+        return None
+    try:
+        trace_id = Langfuse.create_trace_id(seed=str(application_trace_id))
+        return get_langfuse_client().get_trace_url(trace_id=trace_id)
+    except Exception:
+        logger.exception("Langfuse trace URL generation failed")
+        return None
+
+
+async def async_private_trace_url(application_trace_id: object) -> str | None:
+    """Resolve a private trace URL without allowing telemetry I/O to block chat."""
+    if not settings.LANGFUSE_TRACING_ENABLED:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, private_trace_url, application_trace_id),
+            timeout=min(float(settings.LANGFUSE_TIMEOUT_SECONDS), 2.0),
+        )
+    except Exception:
+        logger.exception("Langfuse trace URL resolution failed or timed out")
+        return None
+
+
 def flush_tracing() -> None:
     """Flush queued spans for tests and short-lived processes."""
     if settings.LANGFUSE_TRACING_ENABLED:
@@ -239,10 +322,19 @@ def _value(source: object, field: str) -> object | None:
 
 def _safe_trace_input(state: Mapping[str, Any]) -> dict[str, object]:
     query = state.get("user_query")
-    return {
+    safe = {
         "query_hmac": _telemetry_digest(query) if query is not None else None,
         "query_characters": len(query) if isinstance(query, str) else 0,
     }
+    if content_capture_enabled():
+        history = state.get("conversation_history") or ()
+        return {
+            "question": bounded_content(query),
+            "history_turns": len(history),
+            "uploaded_document": state.get("uploaded_document") is not None,
+            **safe,
+        }
+    return safe
 
 
 def _safe_trace_output(state: Mapping[str, Any]) -> dict[str, object]:
@@ -337,12 +429,17 @@ class SafeObservation:
         *,
         level: Literal["DEFAULT", "WARNING", "ERROR"] | None = None,
         status_code: str | None = None,
+        content_output: Mapping[str, Any] | None = None,
     ) -> None:
+        """Record the typed outcome; ``content_output`` is kept only in full mode."""
         if self.observation is None:
             return
         try:
+            exported: dict[str, Any] = output.export()
+            if content_output and content_capture_enabled():
+                exported = {**bounded_content(content_output), **exported}
             self.observation.update(
-                output=output.export(),
+                output=exported,
                 metadata={"cora_safe_io": True, **output.export()},
                 level=level,
                 status_message=status_code,
@@ -359,8 +456,13 @@ def observed_operation(
     ],
     *,
     input_metadata: TraceMetadata,
+    content_input: Mapping[str, Any] | None = None,
 ) -> Iterator[SafeObservation]:
-    """Create a typed child observation without allowing telemetry to affect work."""
+    """Create a typed child observation without allowing telemetry to affect work.
+
+    ``content_input`` (readable question, filters, excerpts) is attached only
+    when content capture is enabled; otherwise the observation stays typed.
+    """
     if not settings.LANGFUSE_TRACING_ENABLED:
         yield SafeObservation()
         return
@@ -370,10 +472,13 @@ def observed_operation(
 
     try:
         client = get_langfuse_client()
+        observation_input: dict[str, Any] = input_metadata.export()
+        if content_input and content_capture_enabled():
+            observation_input = {**bounded_content(content_input), **observation_input}
         manager = client.start_as_current_observation(
             name=name,
             as_type=observation_type,
-            input=input_metadata.export(),
+            input=observation_input,
             metadata={"cora_safe_io": True, **input_metadata.export()},
         )
         observation = manager.__enter__()
@@ -385,7 +490,7 @@ def observed_operation(
     handle = SafeObservation(observation)
     try:
         yield handle
-    except BaseException as exc:
+    except BaseException:
         try:
             # The caller records a typed, content-free failure. Passing the raw
             # exception into OTel would create an exception event whose message
@@ -545,19 +650,28 @@ class WorkflowTrace:
     """Active root observation and callback for one graph turn."""
 
     observation: Any
-    callback: CallbackHandler
 
     @property
     def graph_config(self) -> dict[str, object]:
+        """Return non-blocking graph metadata; CORA instruments nodes explicitly.
+
+        The LangChain callback handler is intentionally not attached here. Its
+        executor-backed lifecycle can block LangGraph when CORA's authoritative
+        audit session also performs durability barriers. Explicit CORA
+        observations preserve the same parent trace without making telemetry a
+        workflow dependency.
+        """
         return {
-            "callbacks": [self.callback],
             "run_name": _GRAPH_RUN_NAME,
             "tags": ["cora", "governance-first", "langgraph"],
         }
 
     def set_output(self, state: Mapping[str, Any]) -> None:
         try:
-            self.observation.update(output=_safe_trace_output(state))
+            output = _safe_trace_output(state)
+            if content_capture_enabled():
+                output = {"response": bounded_content(state.get("final_response")), **output}
+            self.observation.update(output=output)
             _record_workflow_scores(self.observation.trace_id, state)
         except Exception:
             logger.exception("Langfuse workflow output update failed")
@@ -603,9 +717,6 @@ def workflow_trace(state: Mapping[str, Any]) -> Iterator[WorkflowTrace | None]:
         propagation_manager.__enter__()
         trace = WorkflowTrace(
             observation=observation,
-            callback=CallbackHandler(
-                public_key=settings.LANGFUSE_PUBLIC_KEY or None
-            ),
         )
     except Exception:
         logger.exception("Langfuse workflow trace creation failed")

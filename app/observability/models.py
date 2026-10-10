@@ -11,6 +11,7 @@ from app.core.types import RiskLevel, SensitivityLevel, Sha256Digest
 
 TelemetryComponent = Literal[
     "workflow",
+    "contextualizer",
     "planner",
     "governance",
     "retrieval",
@@ -21,6 +22,7 @@ TelemetryComponent = Literal[
     "finalizer",
     "human_review",
     "policy",
+    "document",
 ]
 TelemetryOutcome = Literal[
     "success",
@@ -74,7 +76,12 @@ WriterResponseType = Literal[
 CriticDecision = Literal["approve", "revise", "retrieve_more", "block", "escalate"]
 
 _SUPPORTED_TOOLS = frozenset(
-    {"search_contracts", "semantic_clause_search", "hybrid_clause_search"}
+    {
+        "search_contracts",
+        "semantic_clause_search",
+        "hybrid_clause_search",
+        "full_text_search",
+    }
 )
 
 
@@ -149,6 +156,8 @@ class TraceMetadata(BaseModel):
     publication_approved: bool | None = None
     human_review_status: Literal["pending"] | None = None
     issue_count: int | None = Field(default=None, ge=0)
+    claim_count: int | None = Field(default=None, ge=0)
+    unsupported_claim_count: int | None = Field(default=None, ge=0)
     audit_event_count: int | None = Field(default=None, ge=0)
     policy_stage: Literal[
         "upload", "parse", "index", "compile", "review", "activate", "load"

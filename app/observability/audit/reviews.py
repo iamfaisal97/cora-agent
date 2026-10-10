@@ -136,7 +136,7 @@ class HumanReviewRepository:
                             )
                         await self._audit.append_with_connection(connection, event)
                         return persisted
-                    status = await connection.execute(
+                    await connection.execute(
                         """
                         INSERT INTO cora_audit.human_review_queue (
                             review_id, trace_id, request_artifact_id, request_digest,
@@ -201,7 +201,7 @@ class HumanReviewRepository:
                         raise AuditIdempotencyConflict(
                             "Only pending reviews may be assigned"
                         )
-                    await connection.execute(
+                    status = await connection.execute(
                         """
                         UPDATE cora_audit.human_review_queue
                         SET status = 'assigned', assigned_reviewer = $2,

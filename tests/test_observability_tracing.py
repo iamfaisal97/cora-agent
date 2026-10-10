@@ -16,6 +16,7 @@ from app.observability.tracing import (
     _safe_trace_output,
     _telemetry_digest,
     observed_operation,
+    private_trace_url,
     telemetry_identifier,
     trace_metadata,
     workflow_trace,
@@ -246,6 +247,40 @@ def test_workflow_trace_setup_failure_degrades_to_untraced_execution(monkeypatch
         assert trace is None
 
 
+def test_private_trace_url_is_deterministic_and_never_changes_visibility(monkeypatch):
+    calls = []
+
+    class _Client:
+        def get_trace_url(self, *, trace_id):
+            calls.append(("get_trace_url", trace_id))
+            return f"https://langfuse.example/project/traces/{trace_id}"
+
+        def create_public_trace_link(self, *_args, **_kwargs):
+            raise AssertionError("trace visibility must never be changed")
+
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", True)
+    monkeypatch.setattr(
+        "app.observability.tracing.get_langfuse_client", lambda: _Client()
+    )
+
+    first = private_trace_url("application-trace-1")
+    second = private_trace_url("application-trace-1")
+
+    assert first == second
+    assert calls[0][0] == "get_trace_url"
+    assert calls[0][1] == calls[1][1]
+
+
+def test_private_trace_url_failure_is_non_authoritative(monkeypatch):
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", True)
+    monkeypatch.setattr(
+        "app.observability.tracing.get_langfuse_client",
+        lambda: (_ for _ in ()).throw(RuntimeError("telemetry unavailable")),
+    )
+
+    assert private_trace_url("application-trace-1") is None
+
+
 def test_workflow_scores_cover_governance_quality_and_publication(monkeypatch):
     calls = []
     client = SimpleNamespace(create_score=lambda **kwargs: calls.append(kwargs))
@@ -335,3 +370,76 @@ async def test_canonical_workflow_invocation_attaches_trace_and_sets_safe_output
     assert result["final_response"] == "sensitive response"
     assert observation.outputs[0]["outcome"] == "completed"
     assert "sensitive response" not in str(observation.outputs[0])
+
+
+def test_content_capture_keeps_prompts_and_io_outside_production(monkeypatch):
+    from app.observability import tracing as t
+    from langfuse.types import MaskOtelSpansParams
+
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", True)
+    monkeypatch.setattr(settings, "LANGFUSE_CONTENT_CAPTURE", "full")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    assert t.content_capture_enabled() is True
+    assert t._mask_langfuse_data(data={"user_query": "visible"}) == {"user_query": "visible"}
+    assert t._mask_otel_spans(params=MaskOtelSpansParams(spans={})).span_patches == {}
+
+    # Trimmed, so one span cannot carry whole documents.
+    trimmed = t.bounded_content({"text": "x" * 10_000, "rows": list(range(40))})
+    assert len(trimmed["text"]) == t._CONTENT_TEXT_LIMIT + 2 and trimmed["rows"][-1] == "… 15 more"
+
+    # Production never captures content, whatever the setting says.
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    assert t.content_capture_enabled() is False
+    assert t._mask_langfuse_data(data={"user_query": "secret"}) == t._FULLY_REDACTED
+
+
+def test_redacted_mode_is_unchanged_by_the_new_setting(monkeypatch):
+    from app.observability import tracing as t
+
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", True)
+    monkeypatch.setattr(settings, "LANGFUSE_CONTENT_CAPTURE", "redacted")
+    assert t.content_capture_enabled() is False
+    assert t._mask_langfuse_data(data={"user_query": "secret"}) == t._FULLY_REDACTED
+
+
+def test_node_content_views_read_like_a_transcript():
+    from app.observability.content_views import node_input_view, node_output_view
+    from app.graph.state import AuditRecord, RetrievalConstraints
+
+    state = {"user_query": "Which law governs it?", "conversation_history": [], "focus_document_ids": ["abc"]}
+    assert node_input_view("planner", state) == {"question": "Which law governs it?", "focus_document_ids": ["abc"]}
+    result = {
+        "retrieval_constraints": RetrievalConstraints(vendors=["Oxbow"], clause_types=["Governing Law"], selected_tools=["search_contracts"]),
+        "risk_level": "Medium",
+        "audit_trace": [AuditRecord(node_name="planner", action="Parsed intent", policy_decisions=["risk_level=Medium"], timestamp="t")],
+    }
+    out = node_output_view("planner", result)
+    assert out["retrieval_constraints"]["vendors"] == ["Oxbow"]
+    assert out["audit"] == [{"action": "Parsed intent", "decisions": ["risk_level=Medium"]}]
+
+
+def test_full_capture_still_never_exports_credentials(monkeypatch):
+    from app.observability import tracing as t
+
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", True)
+    monkeypatch.setattr(settings, "LANGFUSE_CONTENT_CAPTURE", "full")
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+    span_id = OtelSpanIdentifier(trace_id="1" * 32, span_id="2" * 16)
+    span = _span(
+        name="openai.chat",
+        attributes={
+            "http.request.header.authorization": "Bearer sk-secret",
+            "http.request.header.cookie": "session=abc",
+            "http.response.header.set-cookie": "x=y",
+            "gen_ai.prompt": "visible prompt",
+        },
+    )
+
+    patch = t._mask_otel_spans(params=MaskOtelSpansParams(spans={span_id: span})).span_patches[span_id]
+
+    assert set(patch.delete_attributes) == {
+        "http.request.header.authorization",
+        "http.request.header.cookie",
+        "http.response.header.set-cookie",
+    }
+    assert "gen_ai.prompt" not in patch.delete_attributes  # content stays readable

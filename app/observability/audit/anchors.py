@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import json
@@ -123,7 +122,7 @@ class DirectoryAnchorSink:
             if target.read_bytes() != payload:
                 raise AuditAnchorError(
                     "Existing audit anchor conflicts with the requested commitment"
-                )
+                ) from None
             return
         except OSError as exc:
             raise AuditAnchorError(
@@ -136,7 +135,9 @@ class DirectoryAnchorSink:
             os.close(directory_fd)
 
     async def publish(self, anchor: AuditChainAnchor) -> None:
-        await asyncio.to_thread(self._publish_sync, anchor)
+        # The manifest is tiny and publication is an intentional durability
+        # barrier before workflow continuation.
+        self._publish_sync(anchor)
 
     def _read_latest_sync(self, trace_id: str) -> AuditChainAnchor | None:
         if not self._directory.is_absolute():
@@ -173,4 +174,4 @@ class DirectoryAnchorSink:
         """Read the latest commitment from the independent anchor mount."""
         if not trace_id.strip():
             raise ValueError("trace_id must not be empty")
-        return await asyncio.to_thread(self._read_latest_sync, trace_id)
+        return self._read_latest_sync(trace_id)

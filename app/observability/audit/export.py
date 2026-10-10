@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import os
-from datetime import datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -219,7 +217,7 @@ class DirectoryArchiveSink:
                 os.fsync(handle.fileno())
         except FileExistsError:
             if target.read_bytes() != payload:
-                raise AuditPersistenceError("Archived audit bundle conflicts")
+                raise AuditPersistenceError("Archived audit bundle conflicts") from None
             return target
         directory_fd = os.open(self._directory, os.O_RDONLY)
         try:
@@ -234,4 +232,5 @@ class DirectoryArchiveSink:
         principal: AuditPrincipal,
     ) -> Path:
         require_audit_access(principal, "archive_bundle")
-        return await asyncio.to_thread(self._archive_sync, artifact)
+        # Archival is itself the required durability boundary for this call.
+        return self._archive_sync(artifact)

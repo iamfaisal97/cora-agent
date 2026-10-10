@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from app.observability.audit.models import (
     AuditArtifactReceipt,
     AuditArtifactReference,
     AuditCheckpoint,
+    AuditEventDraft,
     AuditPrincipal,
     HumanReviewDecision,
     HumanReviewQueueItem,
@@ -197,3 +199,131 @@ async def test_unauthorized_reviewer_is_rejected_before_queue_access():
 def test_concurrent_review_transition_is_rejected_deterministically():
     with pytest.raises(AuditIdempotencyConflict, match="Concurrent"):
         HumanReviewRepository._require_single_update("UPDATE 0", "assignment")
+
+
+# ── Real HumanReviewRepository.assign() coverage ────────────────────────────
+# The tests above stub the repository entirely (class _Reviews), so the real
+# assign() had no coverage. These drive it through a fake pool, mirroring the
+# pattern in tests/test_audit_repository.py.
+
+
+class _Transaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return False
+
+
+class _ReviewConnection:
+    """Fake asyncpg connection so the real repository logic runs."""
+
+    def __init__(self, row, *, update_status="UPDATE 1"):
+        self.row = row
+        self.update_status = update_status
+        self.execute_calls = []
+
+    def transaction(self):
+        return _Transaction()
+
+    async def fetchrow(self, query, *args):
+        return self.row
+
+    async def execute(self, query, *args):
+        self.execute_calls.append((query, args))
+        return self.update_status
+
+
+class _ReviewPool:
+    def __init__(self, connection):
+        self.value = connection
+
+    @asynccontextmanager
+    async def connection(self):
+        yield self.value
+
+
+class _StubAudit:
+    """Minimal AuditRepository stand-in: only the two members assign() uses."""
+
+    def __init__(self, pool):
+        self.connection_pool = pool
+        self.events = []
+
+    async def append_with_connection(self, connection, event):
+        self.events.append(event)
+        return _receipt(event)
+
+
+def _pending_row():
+    return {
+        "review_id": REVIEW_ID,
+        "trace_id": "trace-1",
+        "request_artifact_id": UUID("00000000-0000-0000-0000-000000000001"),
+        "request_artifact_type": "human_review_request",
+        "request_artifact_sha256": "b" * 64,
+        "request_artifact_key_id": "artifact-v1",
+        "request_digest": "b" * 64,
+        "status": "pending",
+        "assigned_reviewer": None,
+        "decision": None,
+        "decision_artifact_id": None,
+        "decision_artifact_type": None,
+        "decision_artifact_sha256": None,
+        "decision_artifact_key_id": None,
+        "decision_digest": None,
+        "requested_at": NOW,
+        "assigned_at": None,
+        "decided_at": None,
+        "version": 1,
+    }
+
+
+def _assignment_event():
+    return AuditEventDraft(
+        trace_id="trace-1",
+        occurred_at=NOW,
+        actor=_actor(),
+        event_type="human_review_assigned",
+        action="Reviewer assigned",
+        idempotency_key="trace-1:review:assign:1",
+    )
+
+
+def _review_repository(row, *, update_status="UPDATE 1"):
+    connection = _ReviewConnection(row, update_status=update_status)
+    audit = _StubAudit(_ReviewPool(connection))
+    return HumanReviewRepository(audit, clock=lambda: NOW), connection
+
+
+@pytest.mark.asyncio
+async def test_repository_assign_commits_pending_review():
+    # Drives the REAL HumanReviewRepository.assign(). The rest of this file
+    # stubs the repository out, so this path previously had no coverage and a
+    # NameError at reviews.py:216 went unnoticed.
+    repository, connection = _review_repository(_pending_row())
+
+    item, receipt = await repository.assign(
+        REVIEW_ID, _principal(), _assignment_event()
+    )
+
+    assert item.status == "assigned"
+    assert item.assigned_reviewer == _actor()
+    assert item.version == 2
+    assert receipt.sequence_number == 3
+    assert any(
+        "UPDATE cora_audit.human_review_queue" in query
+        for query, _ in connection.execute_calls
+    )
+
+
+@pytest.mark.asyncio
+async def test_repository_assign_rejects_lost_optimistic_update():
+    # "UPDATE 0" means another writer won the version race. The real assign()
+    # must surface AuditIdempotencyConflict, not report a successful
+    # assignment — this asserts the guard actually runs in situ, which the
+    # existing static-helper test cannot show.
+    repository, _ = _review_repository(_pending_row(), update_status="UPDATE 0")
+
+    with pytest.raises(AuditIdempotencyConflict, match="Concurrent"):
+        await repository.assign(REVIEW_ID, _principal(), _assignment_event())
