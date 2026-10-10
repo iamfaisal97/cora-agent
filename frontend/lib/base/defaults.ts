@@ -74,31 +74,31 @@ export const defaultBaseConfig = {
       "body": ""
     },
     "labels": {
-      "composerPlaceholder": "Ask CORA about contracts, clauses, obligations, or risk...",
+      "composerPlaceholder": "Ask CORA anything...",
       "newThread": "New thread",
       "newChat": "New chat"
     },
     "suggestionGroups": [
       {
-        "id": "contract-intelligence",
+        "id": "general-assistance",
         "label": "Try asking",
         "icon": "document",
         "options": [
           {
-            "label": "Summarize termination clauses",
-            "prompt": "Summarize the termination clauses in contracts I am authorized to access."
+            "label": "Termination for convenience",
+            "prompt": "Which contracts allow termination for convenience, and what notice is required?"
           },
           {
-            "label": "Review renewal terms",
-            "prompt": "Summarize renewal terms across contracts I am authorized to access."
+            "label": "Source code escrow",
+            "prompt": "Which contracts have source code escrow provisions?"
           },
           {
-            "label": "Find upcoming expirations",
-            "prompt": "Summarize the expiration dates in contracts I am authorized to access."
+            "label": "Compare renewal terms",
+            "prompt": "Compare the renewal terms across contracts."
           },
           {
-            "label": "Review key commitments",
-            "prompt": "Summarize the minimum commitments in contracts I am authorized to access."
+            "label": "Tell me about IBM",
+            "prompt": "Tell me about IBM contracts."
           }
         ]
       }

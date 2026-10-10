@@ -1,37 +1,27 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
+import {
+  backendUrl,
+  forwardedAuthHeaders,
+  proxyResponse,
+  unavailable,
+} from "@/lib/backend-proxy";
 
 export const runtime = "nodejs";
+// Vercel function limit. A governed answer takes 7-30 s (more with model retries).
+export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
-  const backendUrl = process.env.CORA_API_URL ?? "http://127.0.0.1:8000";
-  const authorization = request.headers.get("authorization");
-  if (!authorization?.toLowerCase().startsWith("bearer ")) {
-    return NextResponse.json(
-      { detail: "Institutional authentication is required." },
-      { status: 401 },
-    );
-  }
-
   try {
     const body = await request.text();
-    const response = await fetch(`${backendUrl.replace(/\/$/, "")}/api/v1/chat`, {
+    const response = await fetch(backendUrl("/api/v1/chat"), {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization,
-      },
+      headers: forwardedAuthHeaders(request, "application/json"),
       body,
       cache: "no-store",
       signal: request.signal,
     });
-    return new NextResponse(response.body, {
-      status: response.status,
-      headers: { "content-type": response.headers.get("content-type") ?? "application/json" },
-    });
+    return proxyResponse(response);
   } catch {
-    return NextResponse.json(
-      { detail: "CORA presentation API is unavailable." },
-      { status: 502 },
-    );
+    return unavailable("CORA presentation API is unavailable.");
   }
 }

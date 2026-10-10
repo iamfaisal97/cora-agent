@@ -1,7 +1,7 @@
 "use client";
 
-import { MarkdownText } from "@/components/assistant-ui/markdown-text";
-import { DotMatrix } from "@/components/assistant-ui/dot-matrix";
+import { StreamingAnswer } from "@/components/assistant-ui/streaming-answer";
+import { StreamingText, type Segment } from "@/components/assistant-ui/elements/streaming-text";
 import { MessageTiming } from "@/components/assistant-ui/message-timing";
 import { ToolFallback } from "@/components/assistant-ui/tool-fallback";
 import {
@@ -23,6 +23,16 @@ import { useBaseConfig } from "@/lib/base/config-provider";
 import { cn } from "@/lib/utils";
 import icon from "@/public/favicon/icon.svg";
 import { DirectiveText } from "@/components/assistant-ui/directive-text";
+import { CriticVerification } from "@/components/assistant-ui/critic-verification";
+import { CoraModelSelector } from "@/components/assistant-ui/cora-model-selector";
+import {
+  ComposerAddAttachment,
+  ComposerAttachments,
+  UserMessageAttachments,
+} from "@/components/assistant-ui/attachment";
+import { CoraMessageTrail } from "@/components/assistant-ui/cora-chain-of-thought";
+import { useCoraReveal } from "@/components/runtime/cora-activity";
+import { useCoraAuth } from "@/components/runtime/cora-auth";
 import {
   ActionBarMorePrimitive,
   ActionBarPrimitive,
@@ -45,7 +55,7 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
-  InfoIcon,
+  LogOutIcon,
   Maximize2Icon,
   MenuIcon,
   Minimize2Icon,
@@ -54,12 +64,11 @@ import {
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
-  ShieldCheckIcon,
   SquareIcon,
 } from "lucide-react";
 import { LexicalComposerInput } from "@assistant-ui/react-lexical";
 import Image from "next/image";
-import { useEffect, useState, type FC } from "react";
+import { useEffect, useMemo, useState, type FC } from "react";
 import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
 import {
   Popover,
@@ -87,6 +96,8 @@ const Logo: FC = () => {
 
 const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => {
   const { assistant } = useBaseConfig();
+  const { user, isGuest, logout } = useCoraAuth();
+  const initial = user.display_name.slice(0, 1).toUpperCase();
 
   return (
     <aside
@@ -137,20 +148,19 @@ const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => {
         <PopoverTrigger asChild>
           <button
             type="button"
-            aria-label="Open presentation profile"
+            aria-label="Open account profile"
             className={cn(
               "border-border/70 hover:bg-accent flex h-16 w-full shrink-0 items-center border-t text-left transition-colors",
               collapsed ? "justify-center" : "gap-3 px-5",
             )}
           >
             <span className="bg-foreground text-background flex size-7 shrink-0 items-center justify-center rounded-md text-xs font-semibold">
-              F
+              {initial}
             </span>
             {!collapsed && (
               <span className="min-w-0">
-                <span className="block truncate text-sm font-medium">Faisal</span>
-                <span className="text-muted-foreground block truncate text-[11px]">
-                  Presentation mode
+                <span className="block truncate text-sm font-medium">
+                  {user.display_name}
                 </span>
               </span>
             )}
@@ -158,16 +168,25 @@ const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => {
         </PopoverTrigger>
         <PopoverContent side="right" align="end" sideOffset={10} className="w-72">
           <PopoverHeader>
-            <PopoverTitle>Presentation profile</PopoverTitle>
+            <PopoverTitle>Account</PopoverTitle>
             <PopoverDescription>
-              This local profile is configured by the server and cannot change
-              authorization or governed data scope.
+              Your access is governed by the server.
             </PopoverDescription>
           </PopoverHeader>
           <div className="border-border mt-3 grid gap-2 border-t pt-3 text-xs">
-            <StatusRow label="User" value="Faisal" />
-            <StatusRow label="Authentication" value="Development token" />
-            <StatusRow label="Production SSO" value="Layer 2 pending" />
+            <StatusRow label="User" value={user.display_name} />
+            {!isGuest && <StatusRow label="Username" value={user.username} />}
+            {!isGuest && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-2 w-full"
+                onClick={() => void logout().catch(() => undefined)}
+              >
+                <LogOutIcon className="size-3.5" />
+                Sign out
+              </Button>
+            )}
           </div>
         </PopoverContent>
       </Popover>
@@ -176,6 +195,7 @@ const Sidebar: FC<{ collapsed?: boolean }> = ({ collapsed }) => {
 };
 
 const MobileSidebar: FC = () => {
+  const { user, isGuest, logout } = useCoraAuth();
   return (
     <Sheet>
       <SheetTrigger asChild>
@@ -195,6 +215,21 @@ const MobileSidebar: FC = () => {
         <div className="relative flex-1 overflow-y-auto p-3">
           <ThreadList />
         </div>
+        <div className="border-border grid gap-2 border-t p-4 text-sm">
+          <div className="min-w-0">
+            <p className="truncate font-medium">{user.display_name}</p>
+          </div>
+          {!isGuest && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void logout().catch(() => undefined)}
+            >
+              <LogOutIcon className="size-3.5" />
+              Sign out
+            </Button>
+          )}
+        </div>
       </SheetContent>
     </Sheet>
   );
@@ -208,17 +243,6 @@ const StatusRow: FC<{ label: string; value: string }> = ({ label, value }) => {
     </div>
   );
 };
-
-const GovernedMode: FC = () => (
-  <div
-    aria-label="Active assistant: CORA Governed"
-    title="The model and access scope are controlled by the server"
-    className="text-muted-foreground flex h-7 items-center gap-1.5 rounded-full px-2 text-xs font-medium"
-  >
-    <ShieldCheckIcon className="size-3.5" aria-hidden />
-    <span>CORA Governed</span>
-  </div>
-);
 
 const ThreadTitle: FC = () => {
   const { assistant } = useBaseConfig();
@@ -278,43 +302,13 @@ const Header: FC<{
         <PanelLeftIcon className="size-4" />
       </TooltipIconButton>
       <ThreadTitle />
-      <Popover>
-        <PopoverTrigger asChild>
-          <TooltipIconButton
-            variant="ghost"
-            size="icon"
-            tooltip="About this session"
-            side="bottom"
-            className="ml-auto size-8 data-[state=open]:bg-accent"
-          >
-            <MoreHorizontalIcon className="size-4" />
-          </TooltipIconButton>
-        </PopoverTrigger>
-        <PopoverContent align="end" sideOffset={8} className="w-72">
-          <PopoverHeader>
-            <PopoverTitle className="flex items-center gap-2">
-              <InfoIcon className="size-4" aria-hidden />
-              CORA session
-            </PopoverTitle>
-            <PopoverDescription>
-              Contract answers pass through Governance, Evidence, Writer,
-              Critic, and fail-closed publication checks.
-            </PopoverDescription>
-          </PopoverHeader>
-          <div className="border-border mt-3 grid gap-2 border-t pt-3 text-xs">
-            <StatusRow label="Mode" value="Governed" />
-            <StatusRow label="History" value="This browser" />
-            <StatusRow label="Uploads" value="Not enabled" />
-          </div>
-        </PopoverContent>
-      </Popover>
       {fullscreenAvailable && (
         <TooltipIconButton
           variant="ghost"
           size="icon"
           tooltip={isFullscreen ? "Exit full screen" : "Enter full screen"}
           side="bottom"
-          className="size-8"
+          className="ml-auto size-8"
           onClick={() => void toggleFullscreen()}
         >
           {isFullscreen ? (
@@ -407,12 +401,39 @@ const ThreadScrollToBottom: FC = () => {
   );
 };
 
+const HEADLINE_WORD_MS = 120;
+
+/** One welcome headline, typed in word by word with the Streaming text element. */
+const WelcomeHeadline: FC<{ text: string }> = ({ text }) => {
+  const segments = useMemo<Segment[]>(() => [{ text }], [text]);
+  const total = text.split(" ").length;
+  const [count, setCount] = useState(() =>
+    globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? total : 0,
+  );
+
+  useEffect(() => {
+    if (count >= total) return;
+    const timer = window.setTimeout(() => setCount((c) => c + 1), HEADLINE_WORD_MS);
+    return () => window.clearTimeout(timer);
+  }, [count, total]);
+
+  return (
+    <StreamingText
+      aria-hidden
+      segments={segments}
+      count={count}
+      streaming={count < total}
+      className="aui-thread-welcome-message-inner min-h-[1.3em] max-w-none text-[clamp(1.65rem,2.3vw,2.15rem)] font-normal tracking-[-0.03em] text-balance"
+    />
+  );
+};
+
 const ThreadWelcome: FC = () => {
   const { assistant } = useBaseConfig();
   const headlines = [
     assistant.welcome.headline,
-    "What contract question can I help you explore?",
-    "Ready to find evidence in your authorized contracts?",
+    "What would you like to explore?",
+    "Ready when you are.",
   ];
   const [headlineIndex, setHeadlineIndex] = useState(0);
 
@@ -426,12 +447,8 @@ const ThreadWelcome: FC = () => {
 
   return (
     <div className="aui-thread-welcome-root mx-auto mb-7 flex w-full max-w-(--thread-max-width) flex-col items-center px-4 text-center">
-      <h1
-        key={headlineIndex}
-        className="aui-thread-welcome-message-inner fade-in slide-in-from-bottom-1 animate-in fill-mode-both text-[clamp(1.65rem,2.3vw,2.15rem)] font-normal tracking-[-0.03em] duration-300"
-      >
-        {headlines[headlineIndex]}
-      </h1>
+      <h1 className="sr-only">{headlines[headlineIndex]}</h1>
+      <WelcomeHeadline key={headlineIndex} text={headlines[headlineIndex]!} />
       {assistant.welcome.body && (
         <p className="text-muted-foreground mt-2 max-w-lg text-sm">
           {assistant.welcome.body}
@@ -444,6 +461,21 @@ const ThreadWelcome: FC = () => {
 const suggestionChipClass =
   "aui-thread-welcome-suggestion border-border/80 bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground h-auto gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-normal whitespace-nowrap transition-colors";
 
+const WelcomeSuggestion: FC<{ label: string; prompt: string }> = ({
+  label,
+  prompt,
+}) => (
+  <ThreadPrimitive.Suggestion
+    prompt={prompt}
+    send
+    clearComposer
+    aria-label={`${label}: ${prompt}`}
+    className={suggestionChipClass}
+  >
+    {label}
+  </ThreadPrimitive.Suggestion>
+);
+
 const ThreadSuggestions: FC = () => {
   const { assistant } = useBaseConfig();
 
@@ -452,14 +484,11 @@ const ThreadSuggestions: FC = () => {
       <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-center gap-2">
         {assistant.suggestionGroups.flatMap((group) =>
           group.options.map((option) => (
-            <ThreadPrimitive.Suggestion
+            <WelcomeSuggestion
               key={`${group.id}-${option.label}`}
+              label={option.label}
               prompt={option.prompt}
-              send
-              className={suggestionChipClass}
-            >
-              {option.label}
-            </ThreadPrimitive.Suggestion>
+            />
           )),
         )}
       </div>
@@ -476,6 +505,7 @@ const Composer: FC = () => {
         data-slot="aui_composer-shell"
         className="border-border focus-within:border-foreground/25 flex w-full flex-col gap-2 rounded-(--composer-radius) border bg-(--composer-bg) p-(--composer-padding) shadow-sm transition-[border-color,box-shadow] focus-within:shadow-[0_0_0_1px_rgba(255,255,255,0.04)] dark:shadow-none"
       >
+        <ComposerAttachments />
         <LexicalComposerInput
           placeholder={assistant.labels.composerPlaceholder}
           className="aui-composer-input [&_.aui-lexical-placeholder]:text-muted-foreground/80 relative max-h-32 min-h-10 w-full resize-none bg-transparent px-2.5 py-1 text-base outline-none [&_.aui-lexical-input]:min-h-lh [&_.aui-lexical-input]:outline-none [&_.aui-lexical-placeholder]:pointer-events-none [&_.aui-lexical-placeholder]:absolute [&_.aui-lexical-placeholder]:top-0 [&_.aui-lexical-placeholder]:right-0 [&_.aui-lexical-placeholder]:left-0 [&_.aui-lexical-placeholder]:truncate [&_.aui-lexical-placeholder]:px-2.5 [&_.aui-lexical-placeholder]:py-1"
@@ -487,10 +517,14 @@ const Composer: FC = () => {
 };
 
 const ComposerAction: FC = () => {
+  // During the reveal the stop button skips the animation instead of
+  // cancelling: the answer is already verified, so nothing is discarded.
+  const { revealing, skip } = useCoraReveal();
   return (
     <div className="aui-composer-action-wrapper relative flex items-center justify-between">
       <div className="flex items-center gap-1">
-        <GovernedMode />
+        <ComposerAddAttachment />
+        <CoraModelSelector />
       </div>
       <div className="flex items-center gap-1.5">
         <AuiIf condition={(s) => !s.thread.isRunning}>
@@ -509,17 +543,30 @@ const ComposerAction: FC = () => {
           </ComposerPrimitive.Send>
         </AuiIf>
         <AuiIf condition={(s) => s.thread.isRunning}>
-          <ComposerPrimitive.Cancel asChild>
+          {revealing ? (
             <Button
               type="button"
               variant="default"
               size="icon"
               className="aui-composer-cancel size-7 rounded-full"
-              aria-label="Stop generating"
+              aria-label="Show the full answer"
+              onClick={skip}
             >
               <SquareIcon className="aui-composer-cancel-icon size-3.5 fill-current" />
             </Button>
-          </ComposerPrimitive.Cancel>
+          ) : (
+            <ComposerPrimitive.Cancel asChild>
+              <Button
+                type="button"
+                variant="default"
+                size="icon"
+                className="aui-composer-cancel size-7 rounded-full"
+                aria-label="Stop generating"
+              >
+                <SquareIcon className="aui-composer-cancel-icon size-3.5 fill-current" />
+              </Button>
+            </ComposerPrimitive.Cancel>
+          )}
         </AuiIf>
       </div>
     </div>
@@ -538,17 +585,8 @@ const MessageError: FC = () => {
 
 const AssistantWorkingIndicator: FC = () => {
   const isEmpty = useAuiState((s) => s.message.content.length === 0);
-  if (isEmpty) {
-    return (
-      <span
-        data-slot="aui_assistant-message-indicator"
-        className="text-muted-foreground inline-flex items-center gap-2 align-middle"
-      >
-        <DotMatrix state="connecting" aria-hidden />
-        <span className="text-sm">Connecting</span>
-      </span>
-    );
-  }
+  // While nothing has arrived, the live trail above the message is the indicator.
+  if (isEmpty) return null;
   return (
     <span
       data-slot="aui_assistant-message-indicator"
@@ -577,6 +615,17 @@ const AssistantMessage: FC = () => {
         data-slot="aui_assistant-message-content"
         className="text-foreground px-2 leading-relaxed wrap-break-word"
       >
+        <CoraMessageTrail />
+        {/* A run stopped before `final` leaves the empty placeholder behind. */}
+        <AuiIf
+          condition={(s) =>
+            s.message.content.length === 0 && s.message.status?.type !== "running"
+          }
+        >
+          <p className="text-muted-foreground text-sm italic">
+            Stopped before an answer was produced.
+          </p>
+        </AuiIf>
         <MessagePrimitive.GroupedParts
           groupBy={groupPartByType({
             reasoning: ["group-chainOfThought", "group-reasoning"],
@@ -610,7 +659,7 @@ const AssistantMessage: FC = () => {
                 );
               }
               case "text":
-                return <MarkdownText />;
+                return <StreamingAnswer />;
               case "reasoning":
                 return <Reasoning {...part} />;
               case "tool-call":
@@ -625,6 +674,7 @@ const AssistantMessage: FC = () => {
           }}
         </MessagePrimitive.GroupedParts>
         <MessageError />
+        <CriticVerification />
       </div>
 
       <div
@@ -695,6 +745,7 @@ const UserMessage: FC = () => {
       data-role="user"
       className="fade-in slide-in-from-bottom-1 animate-in mx-auto grid w-full max-w-(--thread-max-width) auto-rows-auto grid-cols-[minmax(72px,1fr)_auto] content-start gap-y-2 px-2 duration-150 [&:where(>*)]:col-start-2"
     >
+      <UserMessageAttachments />
       <div className="aui-user-message-content-wrapper relative col-start-2 min-w-0">
         <div className="aui-user-message-content peer bg-muted text-foreground rounded-xl px-4 py-2 wrap-break-word empty:hidden">
           <MessagePrimitive.Parts components={{ Text: DirectiveText }} />

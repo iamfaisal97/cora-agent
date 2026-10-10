@@ -215,7 +215,7 @@ const createHistoryProvider = (
     const aui = useAui();
     const history = useMemo(
       () => new BrowserThreadHistoryAdapter(storage, aui, prefix),
-      [aui, storage, prefix],
+      [aui],
     );
     const adapters = useMemo(() => ({ history }), [history]);
 
