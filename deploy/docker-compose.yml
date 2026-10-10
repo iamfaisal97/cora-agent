@@ -1,0 +1,53 @@
+# CORA backend on a CSC cPouta VM: PostgreSQL+pgvector, the FastAPI backend,
+# and Caddy for automatic HTTPS. Only Caddy is reachable from the internet.
+# Usage: see deploy/README.md.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in deploy/.env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./dumps:/dumps:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    env_file: backend.env
+    volumes:
+      # Tamper-evidence anchors and archives of the audit chain; kept across
+      # container rebuilds. Back this volume up together with pgdata.
+      - audit_files:/srv/cora/audit
+    depends_on:
+      db:
+        condition: service_healthy
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      CORA_DOMAIN: ${CORA_DOMAIN:?set CORA_DOMAIN in deploy/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  audit_files:
+  caddy_data:
+  caddy_config:

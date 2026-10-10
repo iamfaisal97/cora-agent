@@ -1,0 +1,8 @@
+# Automatic HTTPS (Let's Encrypt) for the backend's public hostname.
+{$CORA_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy backend:8000 {
+		# Stream chat progress (Server-Sent Events) without buffering.
+		flush_interval -1
+	}
+}
