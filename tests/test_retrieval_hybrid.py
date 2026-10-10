@@ -26,9 +26,11 @@ class _SearchStub:
     def __init__(self, records):
         self.records = records
         self.calls = []
+        self.tables = []
 
-    async def __call__(self, request):
+    async def __call__(self, request, *, table="contract_clauses", any_term=False):
         self.calls.append(request)
+        self.tables.append(table)
         return self.records
 
 

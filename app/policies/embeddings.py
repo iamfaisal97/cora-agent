@@ -7,6 +7,7 @@ from functools import lru_cache
 from langfuse.openai import AsyncOpenAI
 
 from app.core.config import settings
+from app.core.embedding_input import embed_within_context
 from app.core.gateway import retry_gateway_call
 from app.observability.tracing import initialize_tracing, observed_operation, trace_metadata
 
@@ -24,6 +25,28 @@ def get_policy_embedding_client() -> AsyncOpenAI:
     )
 
 
+async def _embed_policy_batch(batch: list[str]) -> list[tuple[float, ...]]:
+    response = await retry_gateway_call(
+        lambda: get_policy_embedding_client().embeddings.create(
+            model=settings.EMBEDDING_MODEL,
+            input=batch,
+            name="embed-policy-chunks",
+            metadata={"cora_component": "policy"},
+        ),
+        operation_name="Policy chunk embedding",
+        telemetry_component="policy",
+    )
+    if len(response.data) != len(batch):
+        raise RuntimeError("Embedding gateway returned the wrong policy vector count")
+    vectors: list[tuple[float, ...]] = []
+    for item in response.data:
+        vector = tuple(float(value) for value in item.embedding)
+        if len(vector) != settings.EMBEDDING_DIMENSIONS:
+            raise RuntimeError("Embedding gateway returned the wrong policy vector dimension")
+        vectors.append(vector)
+    return vectors
+
+
 async def embed_policy_texts(texts: tuple[str, ...]) -> tuple[tuple[float, ...], ...]:
     if not texts or any(not text.strip() for text in texts):
         raise ValueError("Policy embedding input must contain nonblank text")
@@ -35,22 +58,6 @@ async def embed_policy_texts(texts: tuple[str, ...]) -> tuple[tuple[float, ...],
     ) as observation:
         for offset in range(0, len(texts), settings.POLICY_EMBEDDING_BATCH_SIZE):
             batch = texts[offset : offset + settings.POLICY_EMBEDDING_BATCH_SIZE]
-            response = await retry_gateway_call(
-                lambda batch=batch: get_policy_embedding_client().embeddings.create(
-                    model=settings.EMBEDDING_MODEL,
-                    input=list(batch),
-                    name="embed-policy-chunks",
-                    metadata={"cora_component": "policy"},
-                ),
-                operation_name="Policy chunk embedding",
-                telemetry_component="policy",
-            )
-            if len(response.data) != len(batch):
-                raise RuntimeError("Embedding gateway returned the wrong policy vector count")
-            for item in response.data:
-                vector = tuple(float(value) for value in item.embedding)
-                if len(vector) != settings.EMBEDDING_DIMENSIONS:
-                    raise RuntimeError("Embedding gateway returned the wrong policy vector dimension")
-                vectors.append(vector)
+            vectors.extend(await embed_within_context(batch, _embed_policy_batch))
         observation.update(trace_metadata("policy", outcome="success", result_count=len(vectors)))
     return tuple(vectors)

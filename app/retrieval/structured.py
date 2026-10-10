@@ -30,6 +30,19 @@ _BASE_COLUMNS = """
 """
 
 
+# Tables retrieval may read. Both share one column layout, so the governed
+# WHERE clause applies identically; the name is never taken from input.
+CLAUSE_TABLE = "contract_clauses"
+PASSAGE_TABLE = "contract_passages"
+_SEARCHABLE_TABLES = frozenset({CLAUSE_TABLE, PASSAGE_TABLE})
+
+
+def _table(name: str) -> str:
+    if name not in _SEARCHABLE_TABLES:
+        raise ValueError(f"Unsupported retrieval table: {name!r}")
+    return name
+
+
 def _escape_like_pattern(value: str) -> str:
     """Escape PostgreSQL LIKE metacharacters for literal substring matching."""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -106,6 +119,16 @@ def _record_from_row(row: asyncpg.Record, *, distance: float | None = None) -> C
     return ContractClauseRecord.model_validate(values)
 
 
+# Within each document, return the clauses that identify it (who the parties
+# are and what the agreement is) before the alphabetical remainder. Without this,
+# a result limit cuts "Parties" off behind clauses such as "Anti-Assignment", and
+# the Writer correctly refuses to attribute a contract to a vendor it cannot see
+# named in the evidence.
+_IDENTITY_FIRST_ORDER = (
+    "CASE clause_type WHEN 'Parties' THEN 0 WHEN 'Document Name' THEN 1 ELSE 2 END"
+)
+
+
 async def structured_search(
     request: GovernedRetrievalRequest,
 ) -> list[ContractClauseRecord]:
@@ -122,7 +145,7 @@ async def structured_search(
                 SELECT {_BASE_COLUMNS}
                 FROM contract_clauses
                 WHERE {where_clause}
-                ORDER BY document_id, clause_type, id
+                ORDER BY document_id, {_IDENTITY_FIRST_ORDER}, clause_type, id
                 LIMIT ${limit_index}
             """
             async with database_pool.connection() as connection:
@@ -141,6 +164,9 @@ async def structured_search(
 
 async def lexical_search(
     request: GovernedRetrievalRequest,
+    *,
+    table: str = CLAUSE_TABLE,
+    any_term: bool = False,
 ) -> list[ContractClauseRecord]:
     """Return governed clauses ranked by PostgreSQL full-text relevance."""
     with observed_operation(
@@ -151,12 +177,25 @@ async def lexical_search(
         try:
             where_clause, parameters = build_where_clause(request, start_index=2)
             limit_index = len(parameters) + 2
+            # Default: every query term must appear (precise for short clause
+            # rows). any_term: a passage matching some terms qualifies and
+            # ranks by how many and how rare, since a whole question's words
+            # ("how must notices be given") never all occur in one passage.
+            # Prefix matching (':*') also tolerates the OCR typos and word
+            # variants in scanned filings ("SEVERABILITV"). NULLIF keeps a
+            # stopword-only question from forming an invalid query.
+            tsquery = (
+                "to_tsquery('english', NULLIF(replace("
+                "plainto_tsquery('english', $1)::text, ' & ', ':* | '), '') || ':*')"
+                if any_term
+                else "websearch_to_tsquery('english', $1)"
+            )
             query = f"""
                 SELECT {_BASE_COLUMNS}
-                FROM contract_clauses
+                FROM {_table(table)}
                 WHERE ({where_clause})
-                  AND search_vector @@ websearch_to_tsquery('english', $1)
-                ORDER BY ts_rank(search_vector, websearch_to_tsquery('english', $1)) DESC, id ASC
+                  AND search_vector @@ {tsquery}
+                ORDER BY ts_rank(search_vector, {tsquery}) DESC, id ASC
                 LIMIT ${limit_index}
             """
             async with database_pool.connection() as connection:

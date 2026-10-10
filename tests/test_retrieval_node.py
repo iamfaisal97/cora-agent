@@ -4,7 +4,9 @@ import pytest
 import asyncpg
 from openai import OpenAIError
 from pydantic import ValidationError
+from uuid import UUID, uuid4
 
+from app.documents.models import UploadedDocumentContext
 from app.graph.state import (
     AccessScope,
     GovernanceMetadata,
@@ -428,3 +430,204 @@ async def test_retrieval_node_output_uses_typed_retrieved_clause_models(monkeypa
     assert isinstance(serialized["created_at"], str)
     assert serialized["created_at"].startswith("2026-01-15T12:00:00")
     assert "embedding" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_uploaded_document_retrieval_runs_only_after_governance_approval(
+    monkeypatch,
+):
+    upload_calls = []
+
+    async def upload_search(context, query):
+        upload_calls.append((context, query))
+        return []
+
+    monkeypatch.setattr("app.retrieval.node.hybrid_document_search", upload_search)
+    _patch_searches(monkeypatch)
+    trace_id = uuid4()
+    owner_id = uuid4()
+    upload = UploadedDocumentContext(
+        document_id=uuid4(),
+        owner_user_id=owner_id,
+        thread_id=uuid4(),
+        trace_id=trace_id,
+        sanitized_filename="upload.pdf",
+        content_sha256="a" * 64,
+    )
+    rejected = _make_state(
+        selected_tools=["search_contracts"],
+        governance=GovernanceMetadata(
+            is_compliant=False,
+            rejection_reason="Rejected",
+        ),
+    )
+    rejected["uploaded_document"] = upload
+
+    rejected_result = await retrieval_node(rejected)
+
+    assert rejected_result["retrieved_upload_chunks"] == []
+    assert upload_calls == []
+
+    approved = _make_state(selected_tools=["search_contracts"])
+    approved["trace_id"] = str(trace_id)
+    approved["user_context"] = scoped_user.model_copy(
+        update={"user_id": str(owner_id)}
+    )
+    approved["uploaded_document"] = upload
+    approved_result = await retrieval_node(approved)
+
+    assert approved_result["retrieved_upload_chunks"] == []
+    assert upload_calls == [(upload, approved["user_query"])]
+
+
+@pytest.mark.asyncio
+async def test_uploaded_document_retrieval_rejects_cross_trace_context(monkeypatch):
+    upload_search = _SearchStub([])
+    monkeypatch.setattr("app.retrieval.node.hybrid_document_search", upload_search)
+    _patch_searches(monkeypatch)
+    state = _make_state(selected_tools=["search_contracts"])
+    state["trace_id"] = str(uuid4())
+    state["user_context"] = scoped_user.model_copy(
+        update={"user_id": str(uuid4())}
+    )
+    state["uploaded_document"] = UploadedDocumentContext(
+        document_id=uuid4(),
+        owner_user_id=UUID(state["user_context"].user_id),
+        thread_id=uuid4(),
+        trace_id=uuid4(),
+        sanitized_filename="upload.pdf",
+        content_sha256="a" * 64,
+    )
+
+    result = await retrieval_node(state)
+
+    assert result["retrieved_clauses"] == []
+    assert result["retrieved_upload_chunks"] == []
+    assert upload_search.calls == []
+    assert "trace binding" in result["audit_trace"][0].policy_decisions[0]
+
+
+# ── PDF-only questions skip the contract database ───────────────────────────
+
+def _pdf_only_state(owner_id, trace_id):
+    state = _make_state(selected_tools=["search_contracts"])
+    state["trace_id"] = str(trace_id)
+    state["user_context"] = scoped_user.model_copy(update={"user_id": str(owner_id)})
+    state["retrieval_constraints"] = state["retrieval_constraints"].model_copy(
+        update={"search_institutional_contracts": False}
+    )
+    return state
+
+
+@pytest.mark.asyncio
+async def test_pdf_only_question_skips_contract_database(monkeypatch):
+    upload_calls = []
+
+    async def upload_search(context, query):
+        upload_calls.append(query)
+        return []
+
+    monkeypatch.setattr("app.retrieval.node.hybrid_document_search", upload_search)
+    structured, _ = _patch_searches(
+        monkeypatch, structured_records=[_make_record(1, "doc-1")]
+    )
+    owner_id, trace_id = uuid4(), uuid4()
+    state = _pdf_only_state(owner_id, trace_id)
+    state["uploaded_document"] = UploadedDocumentContext(
+        document_id=uuid4(), owner_user_id=owner_id, thread_id=uuid4(),
+        trace_id=trace_id, sanitized_filename="upload.pdf", content_sha256="a" * 64,
+    )
+
+    result = await retrieval_node(state)
+
+    assert structured.calls == []
+    assert result["retrieved_clauses"] == []
+    assert len(upload_calls) == 1
+    assert result["audit_trace"][0].tools_invoked == []
+
+
+@pytest.mark.asyncio
+async def test_pdf_only_flag_is_ignored_without_an_attached_document(monkeypatch):
+    structured, _ = _patch_searches(
+        monkeypatch, structured_records=[_make_record(1, "doc-1")]
+    )
+    state = _pdf_only_state(uuid4(), uuid4())
+
+    result = await retrieval_node(state)
+
+    assert len(structured.calls) == 1
+    assert len(result["retrieved_clauses"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_pinned_follow_up_retries_without_a_vendor_name_that_matched_nothing(
+    monkeypatch,
+):
+    # "Which of these expire before 2010?" named the previous contracts by
+    # full legal name; one spelling difference emptied an otherwise pinned
+    # search. The retry stays inside the previous answer's documents.
+    calls = []
+    record = _make_record(record_id=5, document_id="doc-pinned")
+
+    async def structured(request):
+        calls.append(request)
+        return [] if request.vendors else [record]
+
+    monkeypatch.setattr("app.retrieval.node.structured_search", structured)
+    state = _make_state(selected_tools=["search_contracts"])
+    state["retrieval_constraints"] = RetrievalConstraints(
+        departments=["Physics"],
+        vendors=["Hoffmann‑La Roche Ltd"],
+        document_ids=["doc-pinned"],
+        selected_tools=["search_contracts"],
+    )
+
+    result = await retrieval_node(state)
+
+    assert [r.id for r in result["retrieved_clauses"]] == [5]
+    assert [c.vendors for c in calls] == [["Hoffmann‑La Roche Ltd"], []]
+    assert all(c.document_ids == ["doc-pinned"] for c in calls)
+    assert any("retried within those documents" in d for d in result["audit_trace"][0].policy_decisions)
+
+
+@pytest.mark.asyncio
+async def test_unpinned_vendor_search_is_never_relaxed(monkeypatch):
+    # Without pinned documents, dropping the name would return unrelated
+    # contracts for a company that is simply not in the database.
+    structured, _ = _patch_searches(monkeypatch)
+    state = _make_state(selected_tools=["search_contracts"])
+    state["retrieval_constraints"] = RetrievalConstraints(
+        departments=["Physics"],
+        vendors=["Nokia"],
+        selected_tools=["search_contracts"],
+    )
+
+    result = await retrieval_node(state)
+
+    assert result["retrieved_clauses"] == []
+    assert len(structured.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_database_outage_is_flagged_as_failure_not_as_no_results(monkeypatch):
+    async def outage(_request):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr("app.retrieval.node.structured_search", outage)
+    state = _make_state(selected_tools=["search_contracts"])
+
+    result = await retrieval_node(state)
+
+    assert result["retrieved_clauses"] == []
+    assert result["retrieval_failed"] is True
+
+
+@pytest.mark.asyncio
+async def test_successful_search_with_no_matches_is_not_a_failure(monkeypatch):
+    _patch_searches(monkeypatch)
+    state = _make_state(selected_tools=["search_contracts"])
+
+    result = await retrieval_node(state)
+
+    assert result["retrieved_clauses"] == []
+    assert result["retrieval_failed"] is False

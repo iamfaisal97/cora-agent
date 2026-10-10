@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from app.evidence.assembler import EvidencePackage
 from app.core.types import RiskLevel, SensitivityLevel, Sha256Digest
 from app.retrieval.models import ContractClauseRecord
+from app.documents.models import UploadedDocumentChunkRecord, UploadedDocumentContext
 
 
 
@@ -33,6 +34,29 @@ class RetrievalConstraints(BaseModel):
     expiring_before: Optional[date] = None
     clause_types: List[str] = Field(default_factory=list)
     selected_tools: List[str] = Field(default_factory=list)
+    # False only when a PDF is attached and the question is about that PDF
+    # alone; Retrieval then searches the upload and skips the contract database.
+    search_institutional_contracts: bool = True
+    # Contracts the previous answer cited, set only when a follow-up refers to
+    # them ("which law governs it?"). Governance scope still applies on top.
+    document_ids: List[str] = Field(default_factory=list, max_length=20)
+    # Also search full contract text (contract_passages): set when the question
+    # is not about a specific labelled CUAD clause category.
+    search_full_text: bool = False
+
+
+class ConversationTurn(BaseModel):
+    """One earlier message of the same chat thread, supplied by the browser.
+
+    Untrusted, like the question itself: used only to resolve references in a
+    follow-up, never as evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=4_000)
+    citation_ids: tuple[str, ...] = Field(default_factory=tuple, max_length=50)
 
 
 class GovernanceMetadata(BaseModel):
@@ -68,6 +92,38 @@ class PlanningMetadata(BaseModel):
 CriticDecision = Literal['approve', 'revise', 'retrieve_more', 'block', 'escalate']
 
 
+class WriterClaim(BaseModel):
+    """One fact the Writer stated, with the evidence IDs it cites for it.
+
+    Structured Writer output is already segmented into facts, so the Critic
+    can verify each claim against exactly the excerpts cited for it.
+    """
+
+    model_config = ConfigDict(extra='forbid', frozen=True, str_strip_whitespace=True)
+
+    text: str = Field(min_length=1, max_length=3_000)
+    citation_ids: tuple[str, ...] = Field(min_length=1, max_length=6)
+
+
+ClaimSupport = Literal[
+    'supported',          # the cited excerpt states the claim
+    'partially_supported',  # part of the claim is not in the cited excerpt
+    'unsupported',        # the cited excerpt does not state the claim
+    'contradicted',       # the cited excerpt states something different
+    'unverifiable',       # the excerpt cannot confirm or deny (e.g. redacted)
+]
+
+
+class ClaimVerdict(BaseModel):
+    """The Critic's finding for one Writer claim; stored with the verdict."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True, str_strip_whitespace=True)
+
+    claim_index: int = Field(ge=0, le=99)
+    support: ClaimSupport
+    reason: str = Field(default='', max_length=400)
+
+
 class CriticAssessment(BaseModel):
     """Unsealed Critic assessment returned by deterministic or LLM review."""
 
@@ -81,6 +137,8 @@ class CriticAssessment(BaseModel):
     leakage_ok: bool = False
     revision_instructions: tuple[str, ...] = Field(default_factory=tuple, max_length=20)
     retrieval_query: Optional[str] = Field(default=None, min_length=1, max_length=2_000)
+    # Per-claim findings (empty for deterministic or legacy whole-draft review).
+    claim_verdicts: tuple[ClaimVerdict, ...] = Field(default_factory=tuple, max_length=100)
 
     @model_validator(mode='after')
     def _validate_decision_contract(self) -> 'CriticAssessment':
@@ -157,6 +215,10 @@ class WriterMetadata(BaseModel):
     citations_used: tuple[str, ...] = Field(default_factory=tuple)
     evidence_sufficient: bool = False
     failure_reason: Optional[str] = None
+    render_contract_version: Optional[Literal['cora.writer-claims.v1']] = None
+    # The facts in the draft, each with its citations; set for structured
+    # output so the Critic verifies claim by claim.
+    claims: tuple[WriterClaim, ...] = Field(default_factory=tuple, max_length=100)
 
     @model_validator(mode='after')
     def _validate_status_contract(self) -> 'WriterMetadata':
@@ -169,6 +231,8 @@ class WriterMetadata(BaseModel):
                 raise ValueError('generated Writer metadata requires a response type')
             if self.failure_reason is not None:
                 raise ValueError('generated Writer metadata cannot contain a failure reason')
+            if self.claims and not {c for claim in self.claims for c in claim.citation_ids} <= set(self.citations_used):
+                raise ValueError('claims may only cite citations the draft declares')
         elif self.status == 'insufficient_evidence':
             if self.evidence_sufficient or self.citations_used:
                 raise ValueError('insufficient evidence cannot include grounded citations')
@@ -176,12 +240,20 @@ class WriterMetadata(BaseModel):
                 raise ValueError(
                     'insufficient evidence requires its response type and a reason'
                 )
+            if self.render_contract_version is not None:
+                raise ValueError(
+                    'insufficient evidence cannot include a render contract'
+                )
         else:
-            if self.evidence_sufficient or self.citations_used:
+            if self.evidence_sufficient or self.citations_used or self.claims:
                 raise ValueError('blocked or failed generation cannot include citations')
             if self.response_type is not None or not self.failure_reason:
                 raise ValueError(
                     'blocked or failed generation requires only a failure reason'
+                )
+            if self.render_contract_version is not None:
+                raise ValueError(
+                    'blocked or failed generation cannot include a render contract'
                 )
         return self
 
@@ -246,6 +318,7 @@ class GraphState(TypedDict):
     critic_verdict: Optional[CriticVerdict]
     human_review_request: Optional[HumanReviewRequest]
     revision_count: int   # guard against infinite revise loops
+    uploaded_document: Optional[UploadedDocumentContext]
 
 
 
@@ -258,6 +331,11 @@ class GraphState(TypedDict):
     # Raw, governed retrieval output. Evidence Assembly will later convert these
     # rows into EvidencePackage objects; do not accumulate across turns.
     retrieved_clauses: List[ContractClauseRecord]
+    retrieved_upload_chunks: List[UploadedDocumentChunkRecord]
+    # True when the search itself failed (database or embedding outage), as
+    # opposed to finding nothing; the Writer then reports a temporary fault
+    # instead of telling the user no matching contract exists.
+    retrieval_failed: bool
     # Overwrite (no operator.add) — enforces strict per-query grounding.
     # Do NOT annotate with operator.add: evidence must be rebuilt fresh each query,
     # never accumulated across turns.
@@ -276,3 +354,12 @@ class GraphState(TypedDict):
     
     # 5. Memory
     memory: Optional[SessionMemory]
+    # Earlier turns of this thread (oldest first) and the question as typed;
+    # the Contextualizer rewrites user_query into a standalone question.
+    conversation_history: List[ConversationTurn]
+    original_user_query: Optional[str]
+    focus_document_ids: List[str]
+    # Chat model chosen in the UI (catalogue id); None means the default. Used
+    # by the Contextualizer, Planner and Writer only; the Critic always
+    # verifies with the default model so the answering model never grades itself.
+    model_id: Optional[str]

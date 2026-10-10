@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from uuid import UUID
 
 import httpx
 import pytest
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 
 from app.core.config import settings
 from app.core.integrity import review_mac
+from app.documents.models import UploadedDocumentChunkRecord, UploadedDocumentContext
 from app.evidence.assembler import EvidenceAssembler, EvidencePackage
 from app.graph.nodes.critic import (
     _bounded_verdict,
@@ -146,6 +148,7 @@ def test_critic_prompt_contains_only_minimized_verification_inputs():
     assert set(payload) == {
         "USER_QUERY",
         "RISK_LEVEL",
+        "EVIDENCE_SOURCE_CONTEXT",
         "DRAFT_RESPONSE",
         "WRITER_CITATIONS",
         "ALLOWED_CITATION_IDS",
@@ -155,6 +158,69 @@ def test_critic_prompt_contains_only_minimized_verification_inputs():
     assert "faculty-1" not in messages[1]["content"]
     assert "accessible_departments" not in messages[1]["content"]
     assert "metadata" not in messages[1]["content"]
+
+
+def test_critic_prompt_limits_evidence_to_writer_citations():
+    state = _state(count=2)
+    package = state["evidence_packages"][0]
+    used = package.citations[0].citation_id
+    unused = package.citations[1].citation_id
+    state["draft_response"] = f"Supported answer {used}."
+    state["writer_metadata"] = WriterMetadata(
+        status="generated",
+        response_type="summary",
+        citations_used=(used,),
+        evidence_sufficient=True,
+    )
+
+    payload = json.loads(_build_critic_messages(state, package)[1]["content"])
+
+    assert payload["ALLOWED_CITATION_IDS"] == [used]
+    assert used in payload["APPROVED_EVIDENCE"]
+    assert unused not in payload["APPROVED_EVIDENCE"]
+
+
+def test_critic_prompt_marks_exact_authenticated_upload_context():
+    document_id = UUID("00000000-0000-0000-0000-000000000020")
+    package = EvidenceAssembler().assemble(
+        [],
+        [
+            UploadedDocumentChunkRecord(
+                chunk_id=UUID("00000000-0000-0000-0000-000000000010"),
+                document_id=document_id,
+                document_name="employment.pdf",
+                page_number=1,
+                chunk_ordinal=0,
+                chunk_text="The salary is EUR 3,800 per month.",
+                plaintext_sha256="c" * 64,
+            )
+        ],
+    )
+    citation_id = package.citations[0].citation_id
+    state = _state(count=1)
+    state["uploaded_document"] = UploadedDocumentContext(
+        document_id=document_id,
+        owner_user_id=UUID("00000000-0000-0000-0000-000000000030"),
+        thread_id=UUID("00000000-0000-0000-0000-000000000040"),
+        trace_id=UUID("00000000-0000-0000-0000-000000000050"),
+        sanitized_filename="employment.pdf",
+        content_sha256="d" * 64,
+    )
+    state["evidence_packages"] = [package]
+    state["draft_response"] = f"The salary is EUR 3,800 per month {citation_id}."
+    state["writer_metadata"] = WriterMetadata(
+        status="generated",
+        response_type="summary",
+        citations_used=(citation_id,),
+        evidence_sufficient=True,
+    )
+
+    messages = _build_critic_messages(state, package)
+    payload = json.loads(messages[1]["content"])
+
+    assert payload["EVIDENCE_SOURCE_CONTEXT"] == "authenticated_user_upload"
+    assert "salary" in messages[0]["content"]
+    assert "not by itself a policy or leakage violation" in messages[0]["content"]
 
 
 @pytest.mark.asyncio
@@ -177,6 +243,49 @@ async def test_critic_uses_semantic_review_after_deterministic_checks(monkeypatc
     assert len(calls) == 1
     assert result["audit_trace"][0].node_name == "critic"
     assert result["audit_trace"][0].records_accessed == ["doc-1"]
+
+
+@pytest.mark.asyncio
+async def test_structured_claims_are_verified_claim_by_claim_not_waved_through(
+    monkeypatch,
+):
+    # Structured drafts used to be approved without being read; now the
+    # claim verifier runs and its per-claim findings are sealed with the verdict.
+    from app.graph.state import ClaimVerdict, WriterClaim
+    from app.graph.nodes import critic_claims
+
+    calls = []
+
+    async def review(state, package, claims):
+        calls.append(claims)
+        return critic_claims.ClaimReview(
+            claims=tuple(ClaimVerdict(claim_index=i, support="supported") for i in range(len(claims)))
+        )
+
+    async def whole_draft_must_not_run(state, package):
+        raise AssertionError("structured claims use the claim verifier, not whole-draft review")
+
+    monkeypatch.setattr(critic_claims, "review_claims", review)
+    monkeypatch.setattr("app.graph.nodes.critic._generate_critic_verdict", whole_draft_must_not_run)
+    state = _state()
+    citation = state["writer_metadata"].citations_used[0]
+    state["writer_metadata"] = state["writer_metadata"].model_copy(
+        update={
+            "render_contract_version": "cora.writer-claims.v1",
+            "claims": (WriterClaim(text="Agreement 1 requires notice.", citation_ids=(citation,)),),
+        }
+    )
+
+    result = await critic_node(state)
+
+    assert len(calls) == 1
+    verdict = result["critic_verdict"]
+    assert verdict.decision == "approve"
+    assert verdict.review_mac == review_mac(state)
+    assert [v.support for v in verdict.claim_verdicts] == ["supported"]
+    decisions = result["audit_trace"][0].policy_decisions
+    assert "verification_source=claim_verifier" in decisions
+    assert "claims_checked=1" in decisions
 
 
 @pytest.mark.asyncio
@@ -287,6 +396,57 @@ async def test_critic_counts_independent_documents_not_clause_citations(monkeypa
 
     assert result["critic_verdict"].decision == "retrieve_more"
     assert "independent documents" in result["critic_verdict"].issues[0]
+
+
+@pytest.mark.asyncio
+async def test_critic_accepts_one_explicitly_attached_document_at_high_risk(
+    monkeypatch,
+):
+    document_id = UUID("00000000-0000-0000-0000-000000000020")
+    package = EvidenceAssembler().assemble(
+        [],
+        [
+            UploadedDocumentChunkRecord(
+                chunk_id=UUID("00000000-0000-0000-0000-000000000010"),
+                document_id=document_id,
+                document_name="employment.pdf",
+                page_number=1,
+                chunk_ordinal=0,
+                chunk_text="The salary is EUR 3,800 per month.",
+                plaintext_sha256="c" * 64,
+            )
+        ],
+    )
+    citation_id = package.citations[0].citation_id
+    state = _state(count=1, risk="High")
+    state["uploaded_document"] = UploadedDocumentContext(
+        document_id=document_id,
+        owner_user_id=UUID("00000000-0000-0000-0000-000000000030"),
+        thread_id=UUID("00000000-0000-0000-0000-000000000040"),
+        trace_id=UUID("00000000-0000-0000-0000-000000000050"),
+        sanitized_filename="employment.pdf",
+        content_sha256="d" * 64,
+    )
+    state["evidence_packages"] = [package]
+    state["draft_response"] = f"The salary is EUR 3,800 per month {citation_id}."
+    state["writer_metadata"] = WriterMetadata(
+        status="generated",
+        response_type="summary",
+        citations_used=(citation_id,),
+        evidence_sufficient=True,
+    )
+    calls = []
+
+    async def approve(state, package):
+        calls.append(package)
+        return _approve()
+
+    monkeypatch.setattr("app.graph.nodes.critic._generate_critic_verdict", approve)
+
+    result = await critic_node(state)
+
+    assert result["critic_verdict"].decision == "approve"
+    assert calls == [package]
 
 
 @pytest.mark.asyncio
@@ -522,6 +682,40 @@ async def test_finalizer_rejects_state_changed_after_critic_approval(
 
 
 @pytest.mark.asyncio
+async def test_finalizer_rejects_uploaded_evidence_substituted_after_review():
+    upload = UploadedDocumentChunkRecord(
+        chunk_id="00000000-0000-0000-0000-000000000010",
+        document_id="00000000-0000-0000-0000-000000000020",
+        document_name="upload.pdf",
+        page_number=1,
+        chunk_ordinal=0,
+        chunk_text="Original uploaded clause.",
+        plaintext_sha256="c" * 64,
+    )
+    package = EvidenceAssembler().assemble([], [upload])
+    citation_id = package.citations[0].citation_id
+    state = _state()
+    state["evidence_packages"] = [package]
+    state["draft_response"] = f"Original uploaded clause {citation_id}."
+    state["writer_metadata"] = WriterMetadata(
+        status="generated",
+        response_type="summary",
+        citations_used=(citation_id,),
+        evidence_sufficient=True,
+    )
+    state["critic_verdict"] = _approve().model_copy(
+        update={"review_mac": review_mac(state)}
+    )
+    changed = upload.model_copy(update={"chunk_text": "Substituted clause."})
+    state["evidence_packages"] = [EvidenceAssembler().assemble([], [changed])]
+
+    result = await finalizer_node(state)
+
+    assert result["draft_response"] is None
+    assert result["final_response"] == CRITIC_BLOCKED_RESPONSE
+
+
+@pytest.mark.asyncio
 async def test_finalizer_rejects_mac_from_another_key(monkeypatch):
     state = _state()
     state["critic_verdict"] = _approve().model_copy(
@@ -594,3 +788,86 @@ async def test_human_review_id_is_deterministic_and_request_is_immutable():
     assert first.review_id == second.review_id
     with pytest.raises(ValidationError):
         first.status = "completed"
+
+
+# ── Uploaded-document analysis with a mixed evidence package ────────────────
+# Retrieval always runs the institutional search alongside the upload, so in
+# production the package mixes contract clauses with upload chunks. The
+# single-document exception must follow what the draft actually cites, not the
+# whole package, or a correct answer about an attached PDF can never satisfy
+# High-risk corroboration and loops into human review.
+
+_UPLOAD_DOCUMENT_ID = UUID("00000000-0000-0000-0000-000000000021")
+
+
+def _mixed_upload_state(*, cite_upload: bool, cite_contract: bool) -> dict:
+    upload = UploadedDocumentChunkRecord(
+        chunk_id=UUID("00000000-0000-0000-0000-000000000011"),
+        document_id=_UPLOAD_DOCUMENT_ID,
+        document_name="employment.pdf",
+        page_number=1,
+        chunk_ordinal=0,
+        chunk_text="The salary is EUR 5,200 per month.",
+        plaintext_sha256="c" * 64,
+    )
+    package = EvidenceAssembler().assemble([_record(1), _record(2)], [upload])
+    upload_id = next(
+        c.citation_id for c in package.citations if c.source_kind == "user_upload"
+    )
+    contract_id = next(
+        c.citation_id
+        for c in package.citations
+        if c.source_kind == "institutional_contract"
+    )
+    used = tuple(
+        cid
+        for cid, include in ((upload_id, cite_upload), (contract_id, cite_contract))
+        if include
+    )
+    state = _state(count=1, risk="High")
+    state["uploaded_document"] = UploadedDocumentContext(
+        document_id=_UPLOAD_DOCUMENT_ID,
+        owner_user_id=UUID("00000000-0000-0000-0000-000000000030"),
+        thread_id=UUID("00000000-0000-0000-0000-000000000040"),
+        trace_id=UUID("00000000-0000-0000-0000-000000000050"),
+        sanitized_filename="employment.pdf",
+        content_sha256="d" * 64,
+    )
+    state["evidence_packages"] = [package]
+    state["draft_response"] = "The answer. " + " ".join(used)
+    state["writer_metadata"] = WriterMetadata(
+        status="generated",
+        response_type="summary",
+        citations_used=used,
+        evidence_sufficient=True,
+    )
+    return state
+
+
+@pytest.mark.asyncio
+async def test_critic_accepts_upload_only_answer_from_mixed_package(monkeypatch):
+    async def approve(state, package):
+        return _approve()
+
+    monkeypatch.setattr("app.graph.nodes.critic._generate_critic_verdict", approve)
+
+    result = await critic_node(_mixed_upload_state(cite_upload=True, cite_contract=False))
+
+    assert result["critic_verdict"].decision == "approve"
+
+
+@pytest.mark.asyncio
+async def test_critic_keeps_corroboration_for_institutional_answer_with_upload(
+    monkeypatch,
+):
+    async def approve(state, package):
+        return _approve()
+
+    monkeypatch.setattr("app.graph.nodes.critic._generate_critic_verdict", approve)
+
+    # Draft relies on one institutional contract, not on the attached document,
+    # so the High-risk two-document threshold must still apply.
+    result = await critic_node(_mixed_upload_state(cite_upload=False, cite_contract=True))
+
+    assert result["critic_verdict"].decision == "revise"
+    assert "independent documents" in result["critic_verdict"].issues[0]

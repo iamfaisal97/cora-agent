@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Awaitable, Callable, Mapping
+from uuid import UUID
 
 import asyncpg
 from openai import OpenAIError
@@ -20,14 +21,19 @@ from app.observability.tracing import (
 )
 from app.retrieval.hybrid import hybrid_search
 from app.retrieval.models import ContractClauseRecord, GovernedRetrievalRequest
+from app.retrieval.passages import FULL_TEXT_TOOL, full_text_search
 from app.retrieval.registry import SUPPORTED_RETRIEVAL_TOOLS
 from app.retrieval.semantic import semantic_search
 from app.retrieval.structured import structured_search
+from app.observability.content_views import records_view
 from app.retrieval.telemetry import (
     retrieval_failure_metadata,
     retrieval_input_metadata,
+    retrieval_request_view,
     retrieval_result_metadata,
 )
+from app.documents.models import UploadedDocumentContext
+from app.documents.retrieval import hybrid_document_search
 
 
 logger = logging.getLogger(__name__)
@@ -85,11 +91,22 @@ def _request_from_state(state: GraphState) -> GovernedRetrievalRequest:
         query=state.get("active_retrieval_query") or state["user_query"],
         clause_types=constraints.clause_types,
         vendors=constraints.vendors,
+        document_ids=constraints.document_ids,
         expiring_before=constraints.expiring_before,
         allowed_departments=constraints.departments,
         max_sensitivity=access_scope.max_sensitivity,
         limit=10,
     )
+
+
+def _interleave(
+    first: list[ContractClauseRecord], second: list[ContractClauseRecord]
+) -> list[ContractClauseRecord]:
+    merged: list[ContractClauseRecord] = []
+    for index in range(max(len(first), len(second))):
+        merged.extend(first[index : index + 1])
+        merged.extend(second[index : index + 1])
+    return merged
 
 
 def _deduplicate(records: list[ContractClauseRecord]) -> list[ContractClauseRecord]:
@@ -117,6 +134,7 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
         )
         return {
             "retrieved_clauses": [],
+            "retrieved_upload_chunks": [],
             "audit_trace": [AuditRecord(
                 node_name="retrieval",
                 action="Retrieval skipped: missing authorization or resolved access scope",
@@ -142,6 +160,7 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
         )
         return {
             "retrieved_clauses": [],
+            "retrieved_upload_chunks": [],
             "audit_trace": [
                 AuditRecord(
                     node_name="retrieval",
@@ -154,7 +173,11 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
 
     constraints = state.get("retrieval_constraints") or RetrievalConstraints()
     records: list[ContractClauseRecord] = []
+    upload_records = []
     invoked_tools: list[str] = []
+    vendor_relaxed = False
+    full_text_reason: str | None = None
+    passage_count = 0
 
     if not constraints.selected_tools:
         annotate_current_observation(
@@ -169,6 +192,7 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
         )
         return {
             "retrieved_clauses": [],
+            "retrieved_upload_chunks": [],
             "audit_trace": [
                 AuditRecord(
                     node_name="retrieval",
@@ -197,6 +221,7 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
         )
         return {
             "retrieved_clauses": [],
+            "retrieved_upload_chunks": [],
             "audit_trace": [
                 AuditRecord(
                     node_name="retrieval",
@@ -211,7 +236,14 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
 
     try:
         request = _request_from_state(state)
-        for tool_name in constraints.selected_tools:
+        # A question about the attached PDF alone searches only that PDF. The
+        # flag is honoured only when an upload is actually bound, so it can
+        # never silently empty an ordinary contract-database question.
+        search_contracts = (
+            constraints.search_institutional_contracts
+            or state.get("uploaded_document") is None
+        )
+        for tool_name in constraints.selected_tools if search_contracts else ():
             invoked_tools.append(tool_name)
             strategy = _TOOL_STRATEGY[tool_name]
             with observed_operation(
@@ -222,6 +254,7 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
                     strategy=strategy,
                     selected_tools=(tool_name,),
                 ),
+                content_input=retrieval_request_view(request),
             ) as observation:
                 try:
                     tool_records = await _RETRIEVAL_DISPATCH[tool_name](request)
@@ -236,8 +269,71 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
                     tool_records,
                     strategy=strategy,
                 ).model_copy(update={"selected_tools": (tool_name,)})
-                observation.update(tool_result)
+                observation.update(tool_result, content_output={"records": records_view(tool_records)})
                 records.extend(tool_records)
+        if not records and request.document_ids and request.vendors and search_contracts:
+            # A follow-up pinned to the previous answer's documents can also
+            # name their parties; a name spelled differently from the stored
+            # parties text then matched nothing. The pinned documents already
+            # bound the scope, so retry within them without the name filter.
+            vendor_relaxed = True
+            request = request.model_copy(update={"vendors": []})
+            for tool_name in constraints.selected_tools:
+                records.extend(await _RETRIEVAL_DISPATCH[tool_name](request))
+        if search_contracts and (constraints.search_full_text or not records):
+            # Labelled clauses come first. Full contract text is added when the
+            # question is not about a labelled category, or when the clauses
+            # held nothing (CUAD labels only ~13 passages per contract).
+            full_text_reason = (
+                "question is not about a labelled clause category"
+                if constraints.search_full_text
+                else "no labelled clause matched"
+            )
+            invoked_tools.append(FULL_TEXT_TOOL)
+            with observed_operation(
+                FULL_TEXT_TOOL,
+                "tool",
+                input_metadata=retrieval_input_metadata(
+                    request,
+                    strategy="hybrid",
+                    selected_tools=(FULL_TEXT_TOOL,),
+                ),
+                content_input=retrieval_request_view(request),
+            ) as observation:
+                try:
+                    passages = await full_text_search(request)
+                except Exception as exc:
+                    observation.update(
+                        retrieval_failure_metadata(exc, strategy="hybrid"),
+                        level="ERROR",
+                        status_code="retrieval_failed",
+                    )
+                    raise
+                observation.update(
+                    retrieval_result_metadata(passages, strategy="hybrid").model_copy(
+                        update={"selected_tools": (FULL_TEXT_TOOL,)}
+                    ),
+                    content_output={"records": records_view(passages)},
+                )
+            passage_count = len(passages)
+            # Alternate clause, passage, clause, ... so neither source is
+            # buried: the Writer weighs the first items most.
+            records = _interleave(records, passages)
+        raw_upload = state.get("uploaded_document")
+        if raw_upload is not None:
+            upload_context = (
+                raw_upload
+                if isinstance(raw_upload, UploadedDocumentContext)
+                else UploadedDocumentContext.model_validate(raw_upload)
+            )
+            if upload_context.trace_id != UUID(state["trace_id"]):
+                raise RuntimeError("Uploaded document trace binding is invalid")
+            if upload_context.owner_user_id != UUID(user_context.user_id):
+                raise RuntimeError("Uploaded document owner binding is invalid")
+            upload_records = await hybrid_document_search(
+                upload_context,
+                state.get("active_retrieval_query") or state["user_query"],
+            )
     except (
         asyncpg.PostgresError,
         OpenAIError,
@@ -261,6 +357,8 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
         )
         return {
             "retrieved_clauses": [],
+            "retrieved_upload_chunks": [],
+            "retrieval_failed": True,
             "audit_trace": [AuditRecord(
                 node_name="retrieval",
                 action="Retrieval failed",
@@ -285,6 +383,8 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
     )
     return {
         "retrieved_clauses": records,
+        "retrieved_upload_chunks": upload_records,
+        "retrieval_failed": False,
         "audit_trace": [
             AuditRecord(
                 node_name="retrieval",
@@ -293,6 +393,36 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
                 records_accessed=[record.document_id for record in records],
                 policy_decisions=[
                     "Applied Governance-resolved department and sensitivity constraints.",
+                    *(
+                        []
+                        if search_contracts
+                        else ["Contract database not searched: question concerns the attached document only."]
+                    ),
+                    f"Retrieved {len(upload_records)} owner-bound upload chunk(s).",
+                    *(
+                        [
+                            f"Searched full contract text ({full_text_reason}): "
+                            f"{passage_count} passage(s)."
+                        ]
+                        if full_text_reason
+                        else []
+                    ),
+                    *(
+                        [
+                            "Vendor filter matched none of the previous answer's "
+                            "documents; retried within those documents without it."
+                        ]
+                        if vendor_relaxed
+                        else []
+                    ),
+                    *(
+                        [
+                            "Restricted to the previous answer's documents: "
+                            f"{len(request.document_ids)}"
+                        ]
+                        if request.document_ids
+                        else []
+                    ),
                     *(
                         [f"Applied vendor filter: {request.vendors}"]
                         if request.vendors
@@ -332,6 +462,8 @@ async def retrieval_node(state: GraphState) -> dict:
         )
         return {
             "retrieved_clauses": [],
+            "retrieved_upload_chunks": [],
+            "retrieval_failed": True,
             "audit_trace": [
                 AuditRecord(
                     node_name="retrieval",

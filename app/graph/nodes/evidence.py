@@ -14,6 +14,7 @@ from app.observability.tracing import (
     telemetry_identifier,
 )
 from app.retrieval.models import ContractClauseRecord
+from app.documents.models import UploadedDocumentChunkRecord
 
 
 logger = logging.getLogger(__name__)
@@ -34,7 +35,14 @@ def _contract_records(
 async def evidence_node(state: GraphState) -> dict:
     """Assemble the sole Writer-facing evidence package for this request."""
     retrieved_clauses = state.get("retrieved_clauses")
-    input_count = len(retrieved_clauses) if isinstance(retrieved_clauses, list) else 0
+    retrieved_upload_chunks = state.get("retrieved_upload_chunks", [])
+    input_count = (
+        len(retrieved_clauses) if isinstance(retrieved_clauses, list) else 0
+    ) + (
+        len(retrieved_upload_chunks)
+        if isinstance(retrieved_upload_chunks, list)
+        else 0
+    )
     with observed_operation(
         "assemble-evidence",
         "chain",
@@ -46,8 +54,21 @@ async def evidence_node(state: GraphState) -> dict:
         try:
             if not isinstance(retrieved_clauses, list):
                 raise TypeError("retrieved_clauses must be a list")
+            if not isinstance(retrieved_upload_chunks, list):
+                raise TypeError("retrieved_upload_chunks must be a list")
             records = _contract_records(retrieved_clauses)
-            package = EvidenceAssembler().assemble(records)
+            upload_records = [
+                item
+                if isinstance(item, UploadedDocumentChunkRecord)
+                else UploadedDocumentChunkRecord.model_validate(item)
+                for item in retrieved_upload_chunks
+            ]
+            assembler = EvidenceAssembler()
+            package = (
+                assembler.assemble(records, upload_records)
+                if upload_records
+                else assembler.assemble(records)
+            )
         except Exception as exc:
             logger.exception("Evidence assembly failed")
             failure = TraceMetadata(
@@ -93,7 +114,7 @@ async def evidence_node(state: GraphState) -> dict:
                 telemetry_identifier(
                     "record",
                     {
-                        "clause_id": citation.clause_id,
+                        "citation_id": citation.citation_id,
                         "document_id": citation.document_id,
                     },
                 )
@@ -113,7 +134,7 @@ async def evidence_node(state: GraphState) -> dict:
                         citation.document_id for citation in package.citations
                     ],
                     policy_decisions=[
-                        "Formatted only governed clause fields for the Writer evidence boundary."
+                        "Formatted only approved contract and owner-bound upload fields for the Writer evidence boundary."
                     ],
                     timestamp=datetime.now(timezone.utc).isoformat(),
                 )

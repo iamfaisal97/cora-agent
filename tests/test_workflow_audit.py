@@ -82,6 +82,7 @@ async def test_canonical_workflow_persists_every_delta_and_anchor_before_return(
     assert result["final_response"]
     assert [event.event_type for event in repository.events] == [
         "workflow_started",
+        "node_completed",  # contextualizer (direct edge, no routing decision)
         "node_completed",
         "route_selected",
         "node_completed",
@@ -108,7 +109,7 @@ async def test_required_persistence_outage_stops_before_next_route(monkeypatch, 
     )
     monkeypatch.setattr(audit_workflow, "audit_repository", repository)
 
-    with pytest.raises(RequiredAuditPersistenceError, match="after node planner"):
+    with pytest.raises(RequiredAuditPersistenceError, match="after node contextualizer"):
         await invoke_workflow(_state())
 
     assert [event.event_type for event in repository.events] == ["workflow_started"]

@@ -6,11 +6,15 @@ import app.graph.workflow as workflow_module
 from app.core.config import settings
 from app.graph.nodes.finalizer import CRITIC_BLOCKED_RESPONSE
 from app.graph.nodes.human_review import HUMAN_REVIEW_RESPONSE
-from app.graph.nodes.governance_rejection import GOVERNANCE_REJECTION_RESPONSE
+from app.graph.nodes.governance_rejection import (
+    GOVERNANCE_REJECTION_RESPONSE,
+    PLANNING_FAILED_RESPONSE,
+)
 from app.graph.nodes.writer import WriterLLMResponse
 from app.graph.state import AccessScope, CriticVerdict, GovernanceMetadata, UserContext
 from app.graph.workflow import (
     compiled_graph,
+    invoke_workflow,
     route_after_critic,
     route_after_governance,
     route_after_planner,
@@ -51,6 +55,7 @@ async def test_unauthorized_workflow_terminates_before_retrieval():
 
     audit_trace = result["audit_trace"]
     assert [entry.node_name for entry in audit_trace] == [
+        "contextualizer",
         "planner",
         "governance",
         "governance_rejection",
@@ -64,6 +69,41 @@ async def test_unauthorized_workflow_terminates_before_retrieval():
     assert result["writer_metadata"] is None
     assert result["final_response"] == GOVERNANCE_REJECTION_RESPONSE
     assert "authorization" in audit_trace[-1].policy_decisions[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_canonical_workflow_emits_ordered_content_free_progress_events(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "LANGFUSE_TRACING_ENABLED", False)
+    events = []
+
+    async def sink(event_type, node_name, status, safe_details):
+        events.append((event_type, node_name, status, safe_details))
+
+    await invoke_workflow(
+        _seed_state("secret user question", faculty),
+        event_sink=sink,
+    )
+
+    assert events == [
+        ("node_started", "contextualizer", "started", {}),
+        ("node_completed", "contextualizer", "succeeded", {}),
+        ("node_started", "planner", "started", {}),
+        ("node_completed", "planner", "succeeded", {}),
+        ("route_selected", "planner", "succeeded", {"route": "governance"}),
+        ("node_started", "governance", "started", {}),
+        ("node_completed", "governance", "succeeded", {}),
+        (
+            "route_selected",
+            "governance",
+            "blocked",
+            {"route": "governance_rejection"},
+        ),
+        ("node_started", "governance_rejection", "started", {}),
+        ("node_completed", "governance_rejection", "succeeded", {}),
+    ]
+    assert "secret user question" not in repr(events)
 
 
 def test_governance_router_allows_only_fully_approved_state():
@@ -129,9 +169,12 @@ async def test_planning_failure_never_enters_governance_retrieval_or_writer(
     assert result["retrieved_clauses"] == []
     assert result["evidence_packages"] == []
     assert [entry.node_name for entry in result["audit_trace"]] == [
+        "contextualizer",
         "planner",
         "governance_rejection",
     ]
+    # A planning fault is a service failure, not an access decision.
+    assert result["final_response"] == PLANNING_FAILED_RESPONSE
 
 
 @pytest.mark.parametrize(
@@ -198,14 +241,16 @@ async def test_governance_rejection_branch_never_invokes_downstream_nodes(monkey
     monkeypatch.setattr(workflow_module, "evidence_node", must_not_run)
     monkeypatch.setattr(workflow_module, "writer_node", must_not_run)
     graph = workflow_module.build_workflow().compile()
-    authorized_faculty = faculty.model_copy(update={"is_authorized": True})
+    # Departments no longer drive rejection; an unverified identity does.
+    unauthorized_faculty = faculty.model_copy(update={"is_authorized": False})
 
     result = await graph.ainvoke(
-        _seed_state("export all agreements from Finance", authorized_faculty)
+        _seed_state("export all agreements from Finance", unauthorized_faculty)
     )
 
     assert result["governance_metadata"].is_compliant is False
     assert [entry.node_name for entry in result["audit_trace"]] == [
+        "contextualizer",
         "planner",
         "governance",
         "governance_rejection",
@@ -216,7 +261,7 @@ async def test_governance_rejection_branch_never_invokes_downstream_nodes(monkey
     rejection_audit = result["audit_trace"][-1]
     assert rejection_audit.tools_invoked == []
     assert rejection_audit.records_accessed == []
-    assert any("Finance" in decision for decision in rejection_audit.policy_decisions)
+    assert any("authorization" in decision.lower() for decision in rejection_audit.policy_decisions)
     assert "Finance" not in result["final_response"]
 
 
@@ -276,6 +321,7 @@ async def test_authorized_workflow_retrieves_and_assembles_evidence(monkeypatch)
     result = await compiled_graph.ainvoke(state)
 
     assert [entry.node_name for entry in result["audit_trace"]] == [
+        "contextualizer",
         "planner",
         "governance",
         "retrieval",
@@ -408,6 +454,7 @@ async def test_retrieve_more_reenters_planner_governance_and_retrieval(monkeypat
     )
 
     assert [entry.node_name for entry in result["audit_trace"]] == [
+        "contextualizer",
         "planner",
         "governance",
         "retrieval",
@@ -578,23 +625,27 @@ async def test_workflow_state_flows_between_nodes():
 
 
 @pytest.mark.asyncio
-async def test_workflow_rejects_critical_out_of_scope_end_to_end():
-    # Real query text now drives this, no monkeypatch: the heuristic fallback
-    # (app/graph/nodes/planner.py::_heuristic_analysis) extracts "Finance" via
-    # _extract_departments, which reads the department vocabulary from
-    # policies.yaml through policy_engine.load_policies(). This proves the
-    # Step 1 fix actually closed the gap, rather than just adding dead code
-    # alongside the old workaround.
+async def test_department_wording_no_longer_triggers_critical_rejection(monkeypatch):
+    # Departments are stored labels only and never become retrieval filters.
+    # Previously "from Finance" at Critical risk was rejected as out-of-scope for
+    # a Physics faculty member; now the wording is ignored and, under the
+    # role-scoped test policy, the request is simply scoped to the user's own
+    # department and proceeds.
+    async def no_records(request):
+        return []
+
+    monkeypatch.setattr("app.retrieval.node.hybrid_search", no_records)
+    monkeypatch.setattr("app.retrieval.node.semantic_search", no_records)
+    monkeypatch.setattr("app.retrieval.node.structured_search", no_records)
     authorized = faculty.model_copy(update={"is_authorized": True})
     state = _seed_state("export all agreements from Finance", authorized)
     result = await compiled_graph.ainvoke(state)
 
     assert result["risk_level"] == "Critical"
-    assert result["governance_metadata"].is_compliant is False
-    assert result["governance_metadata"].rejection_reason is not None
-    # Governance's reject branch clears departments on rejection — the final
-    # state reflects governance's decision, not the planner's raw proposal.
-    assert result["retrieval_constraints"].departments == []
+    assert result["governance_metadata"].is_compliant is True
+    assert result["governance_metadata"].rejection_reason is None
+    assert result["retrieval_constraints"].departments == ["Physics"]
+    assert result["final_response"] != GOVERNANCE_REJECTION_RESPONSE
 
 @pytest.mark.asyncio
 async def test_workflow_governance_populates_access_scope(monkeypatch):
@@ -674,7 +725,11 @@ async def test_authorized_unrestricted_workflow_dispatches_with_wildcard_scope(
     assert requests[0].max_sensitivity == "restricted"
     assert result["retrieval_constraints"].departments == ["*"]
     assert result["final_response"].startswith("The agreement covers")
-    assert result["audit_trace"][2].tools_invoked == ["hybrid_clause_search"]
+    # Not a labelled clause category, so full contract text is searched too.
+    assert result["audit_trace"][3].tools_invoked == [
+        "hybrid_clause_search",
+        "full_text_search",
+    ]
 
 
 @pytest.mark.asyncio
@@ -700,3 +755,25 @@ async def test_workflow_narrows_out_of_scope_non_critical(monkeypatch):
     assert "Finance" not in result["retrieval_constraints"].departments
     # And injected the user's own department instead.
     assert "Physics" in result["retrieval_constraints"].departments
+
+
+def test_retrieval_progress_details_are_counts_only():
+    from types import SimpleNamespace
+
+    from app.graph.workflow import _completion_details
+
+    secret = "confidential clause text"
+    result = {
+        "retrieved_clauses": [
+            SimpleNamespace(document_id="doc_a", clause_text=secret),
+            SimpleNamespace(document_id="doc_a", clause_text=secret),
+            SimpleNamespace(document_id="doc_b", clause_text=secret),
+        ],
+        "retrieved_upload_chunks": [SimpleNamespace(document_id="up_1", text=secret)],
+    }
+
+    details = _completion_details("retrieval", result)
+
+    assert details == {"passages": 4, "documents": 3}
+    assert all(type(value) is int for value in details.values())
+    assert _completion_details("writer", {"draft_response": secret}) == {}

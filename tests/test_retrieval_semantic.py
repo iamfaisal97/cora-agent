@@ -174,7 +174,12 @@ async def test_semantic_search_orders_by_distance_and_binds_vector(monkeypatch):
     assert records[0].distance == 0.25
     query, params = fake_pool._connection.queries[0]
     assert "embedding <=> $1 AS distance" in query
-    assert "ORDER BY embedding <=> $1 ASC, id ASC" in query
+    # Governed filters apply inside the materialized CTE, before exact
+    # ranking; ordering the table by distance would let the HNSW index drop
+    # filtered matches.
+    assert "WITH candidates AS MATERIALIZED" in query
+    assert "ORDER BY distance ASC, id ASC" in query
+    assert "ORDER BY embedding" not in query
     assert isinstance(params[0], Vector)
     assert params[-1] == 5
 
@@ -216,3 +221,32 @@ async def test_semantic_search_sql_is_read_only_select(monkeypatch):
     assert not re.search(
         r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE)\b", query.upper()
     )
+
+
+@pytest.mark.asyncio
+async def test_long_question_is_shortened_to_fit_the_embedding_window(monkeypatch):
+    # A 3,000-character question exceeded the model's 512 tokens and failed
+    # the whole search; it must instead be embedded from its leading part.
+    import httpx
+    from openai import BadRequestError
+
+    sent = []
+
+    async def create(**kwargs):
+        sent.append(kwargs["input"])
+        if len(kwargs["input"]) > 1_000:
+            response = httpx.Response(400, request=httpx.Request("POST", "https://gateway.test/v1/embeddings"))
+            message = "This model's maximum context length is 512 tokens."
+            raise BadRequestError(message, response=response, body={"error": message})
+        return SimpleNamespace(data=[SimpleNamespace(embedding=[0.1] * 1024)])
+
+    monkeypatch.setattr(settings, "EMBEDDING_DIMENSIONS", 1024)
+    monkeypatch.setattr(
+        "app.retrieval.semantic.get_embedding_client",
+        lambda: SimpleNamespace(embeddings=SimpleNamespace(create=create)),
+    )
+
+    vector = await embed_query("a" * 3_000)
+
+    assert len(vector) == 1024
+    assert len(sent[0]) == 3_000 and len(sent[-1]) <= 1_000

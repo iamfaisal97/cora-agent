@@ -1,10 +1,10 @@
 import base64
 import binascii
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_INTEGRITY_HMAC_KEY = "dev-only-integrity-hmac-key-change-me"
@@ -14,6 +14,7 @@ _DEFAULT_AUDIT_ARTIFACT_KEY = (
 )
 _DEFAULT_AUDIT_ANCHOR_HMAC_KEY = "dev-only-audit-anchor-key-change-me"
 _DEFAULT_POLICY_HMAC_KEY = "dev-only-policy-hmac-key-change-me"
+_DEFAULT_SESSION_CSRF_HMAC_KEY = "dev-only-session-csrf-key-change-me"
 _DEFAULT_POLICY_ARTIFACT_KEY = (
     "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 )
@@ -37,6 +38,25 @@ def _postgres_target(database_url: str) -> tuple[str | None, int, str]:
 def _postgres_username(database_url: str) -> str | None:
     normalized = database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
     return urlparse(normalized).username
+
+
+class ModelCatalogEntry(BaseModel):
+    """One selectable chat model with its own credentials."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9._:/-]+$")
+    label: str = Field(min_length=1, max_length=80)
+    # Vendor of the model weights, for the picker's logo ("openai", "alibaba", "google", ...).
+    provider: str | None = Field(default=None, max_length=40, pattern=r"^[a-z0-9-]+$")
+    api_key: SecretStr
+    base_url: str | None = None
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+    # "json_schema": the gateway enforces the schema (default). "json_object":
+    # the schema is described in the prompt and validated by CORA. Gemma4 on
+    # this gateway never terminates under schema enforcement (2,400 tokens,
+    # 112 s) but answers validly in ~13 s in json_object mode.
+    structured_output: Literal["json_schema", "json_object"] = "json_schema"
 
 
 class Settings(BaseSettings):
@@ -64,6 +84,14 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = ""            # ConfidentialMind endpoint
     LLM_MODEL: str = Field(default="gpt-4o-mini", min_length=1)
+    LLM_MODEL_LABEL: str = Field(default="Default model", min_length=1, max_length=80)
+    LLM_MODEL_PROVIDER: str | None = Field(default=None, max_length=40, pattern=r"^[a-z0-9-]+$")
+    # Additional chat models users may select. ConfidentialMind issues one API
+    # key per model, so each entry carries its own key (and optional endpoint
+    # and request options, e.g. {"chat_template_kwargs": {"enable_thinking":
+    # false}} for a thinking model). The default LLM_MODEL is always offered
+    # first and is the only model the Critic ever uses.
+    LLM_MODEL_CATALOG: list[ModelCatalogEntry] = Field(default_factory=list, max_length=20)
     LLM_TIMEOUT_SECONDS: int = Field(default=60, ge=1, le=300)
     GATEWAY_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
     GATEWAY_RETRY_BASE_DELAY_SECONDS: float = Field(default=0.25, ge=0, le=60)
@@ -77,10 +105,89 @@ class Settings(BaseSettings):
     EMBEDDING_DIMENSIONS: int = Field(default=1024, ge=1024, le=1024)
     WRITER_MAX_EVIDENCE_CHARS: int = Field(default=60_000, ge=1)
     WRITER_MAX_OUTPUT_TOKENS: int = Field(default=2_400, ge=1, le=100_000)
-    CRITIC_MAX_OUTPUT_TOKENS: int = Field(default=1_600, ge=1, le=10_000)
+    # Reasoning models spend most of this budget before emitting the small
+    # verdict; 1,600 intermittently ran out (LengthFinishReasonError).
+    CRITIC_MAX_OUTPUT_TOKENS: int = Field(default=4_000, ge=1, le=10_000)
     CRITIC_MAX_REVISIONS: int = Field(default=2, ge=0, le=10)
+    # Claim-by-claim verification of structured Writer output (the
+    # architecture's "validate every output"); False keeps only the
+    # deterministic structural checks for structured drafts.
+    CRITIC_CLAIM_VERIFICATION_ENABLED: bool = True
+    # "escalate" normally routes to the durable human-review queue. Where no
+    # reviewer works that queue (staging demo), an escalation is answered as a
+    # safe block instead of leaving the user waiting on a review that never comes.
+    CRITIC_ESCALATE_TO_HUMAN_REVIEW: bool = True
     DATABASE_CONNECT_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=300)
     DATABASE_COMMAND_TIMEOUT_SECONDS: int = Field(default=30, ge=1, le=300)
+
+    # ── Application database (sessions, uploads, safe workflow metadata) ───
+    # This database is isolated from both institutional contract data and the
+    # authoritative audit ledger. Runtime code never uses migration credentials.
+    APP_DATABASE_URL: str = ""
+    APP_DATABASE_MIGRATION_URL: str = ""
+    APP_DATABASE_SSL_MODE: Literal[
+        "disable", "require", "verify-ca", "verify-full"
+    ] = "disable"
+    APP_DATABASE_CONNECT_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=300)
+    APP_DATABASE_COMMAND_TIMEOUT_SECONDS: int = Field(default=30, ge=1, le=300)
+    APP_DATABASE_MIN_POOL_SIZE: int = Field(default=1, ge=1, le=20)
+    APP_DATABASE_MAX_POOL_SIZE: int = Field(default=5, ge=1, le=50)
+    # 4 MiB keeps uploads under the ~4.5 MB request-body limit of the Vercel
+    # proxy that sits in front of the backend.
+    APP_UPLOAD_MAX_BYTES: int = Field(default=4_194_304, ge=1, le=52_428_800)
+    APP_UPLOAD_MAX_PAGES: int = Field(default=250, ge=1, le=2_000)
+    APP_UPLOAD_MAX_EXTRACTED_CHARS: int = Field(
+        default=2_000_000, ge=50, le=20_000_000
+    )
+    APP_UPLOAD_CHUNK_MAX_CHARS: int = Field(default=1_400, ge=200, le=20_000)
+    APP_UPLOAD_CHUNK_OVERLAP_CHARS: int = Field(default=150, ge=0, le=5_000)
+    APP_UPLOAD_EMBEDDING_BATCH_SIZE: int = Field(default=32, ge=1, le=256)
+    APP_UPLOAD_TTL_MINUTES: int = Field(default=60, ge=5, le=10_080)
+    APP_UPLOAD_RETRIEVAL_LIMIT: int = Field(default=5, ge=1, le=20)
+    # Full-contract passages added beside labelled clauses (contract_passages).
+    FULL_TEXT_PASSAGE_LIMIT: int = Field(default=5, ge=1, le=20)
+
+    # ── Guest access (no sign-in) ────────────────────────────────────────────
+    # When enabled, every request runs as one shared, server-defined guest
+    # account: the browser never shows a sign-in screen. Governance, risk
+    # classification, Critic review and audit logging still apply. Refused in
+    # production because it removes user accountability.
+    GUEST_ACCESS_ENABLED: bool = False
+    GUEST_DISPLAY_NAME: str = Field(default="Guest", min_length=1, max_length=200)
+    GUEST_DEPARTMENT: str = Field(default="General", min_length=1, max_length=128)
+    GUEST_GOVERNANCE_ROLE: str = Field(default="legal", min_length=1, max_length=64)
+    GUEST_TENANT_ID: str = Field(default="institution", min_length=1, max_length=256)
+
+    # ── Browser session authentication ─────────────────────────────────────
+    SESSION_AUTH_ENABLED: bool = True
+    SESSION_COOKIE_NAME: str = Field(
+        default="cora_session",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$",
+    )
+    SESSION_CSRF_COOKIE_NAME: str = Field(
+        default="cora_csrf",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$",
+    )
+    SESSION_CSRF_HEADER_NAME: str = Field(
+        default="X-CSRF-Token",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z][A-Za-z0-9-]{0,63}$",
+    )
+    SESSION_CSRF_HMAC_KEY: SecretStr = Field(
+        default=SecretStr(_DEFAULT_SESSION_CSRF_HMAC_KEY),
+        min_length=32,
+    )
+    SESSION_TTL_HOURS: int = Field(default=12, ge=1, le=720)
+    SESSION_CSRF_TTL_SECONDS: int = Field(default=3_600, ge=60, le=86_400)
+    SESSION_COOKIE_SECURE: bool = False
+    SESSION_COOKIE_SAMESITE: Literal["lax", "strict"] = "lax"
+    SESSION_PASSWORD_MIN_LENGTH: int = Field(default=12, ge=10, le=128)
+    SESSION_PASSWORD_MAX_LENGTH: int = Field(default=256, ge=32, le=1_024)
 
     # ── Langfuse tracing (non-authoritative observability) ───────────────────
     LANGFUSE_TRACING_ENABLED: bool = False
@@ -90,6 +197,12 @@ class Settings(BaseSettings):
     LANGFUSE_SAMPLE_RATE: float = Field(default=1.0, gt=0, le=1)
     LANGFUSE_TIMEOUT_SECONDS: int = Field(default=5, ge=1, le=60)
     LANGFUSE_RELEASE: str = ""
+    # "redacted": traces carry typed, content-free telemetry only (prompts,
+    # completions, queries and clause text are removed before export).
+    # "full": prompts, completions and readable node/tool inputs and outputs
+    # are kept, so each step can be inspected in Langfuse. Development and
+    # public-data demos only; production always runs redacted.
+    LANGFUSE_CONTENT_CAPTURE: Literal["redacted", "full"] = "redacted"
 
     # ── Authentication (RBAC / SSO) ──────────────────────────────────────────
     OIDC_ENABLED: bool = False
@@ -258,6 +371,38 @@ class Settings(BaseSettings):
 
 
     # ── Production Guardrails ────────────────────────────────────────────────
+    @field_validator("LLM_MODEL_CATALOG")
+    @classmethod
+    def _validate_model_catalog(cls, entries: list["ModelCatalogEntry"], info) -> list["ModelCatalogEntry"]:
+        ids = [entry.id for entry in entries]
+        if len(set(ids)) != len(ids):
+            raise ValueError("LLM_MODEL_CATALOG contains duplicate model ids")
+        default = info.data.get("LLM_MODEL")
+        if default in ids:
+            raise ValueError("LLM_MODEL_CATALOG must not repeat the default LLM_MODEL")
+        return entries
+
+    def model_options(self) -> list[dict[str, object]]:
+        """Public list of selectable models; the default comes first."""
+        return [
+            {"id": self.LLM_MODEL, "label": self.LLM_MODEL_LABEL, "provider": self.LLM_MODEL_PROVIDER, "default": True},
+            *(
+                {"id": e.id, "label": e.label, "provider": e.provider, "default": False}
+                for e in self.LLM_MODEL_CATALOG
+            ),
+        ]
+
+    def is_selectable_model(self, model_id: str | None) -> bool:
+        return model_id is None or model_id == self.LLM_MODEL or any(
+            e.id == model_id for e in self.LLM_MODEL_CATALOG
+        )
+
+    def model_label(self, model_id: str | None) -> str:
+        for entry in self.LLM_MODEL_CATALOG:
+            if entry.id == model_id:
+                return entry.label
+        return self.LLM_MODEL_LABEL
+
     @model_validator(mode="after")
     def _enforce_production_security(self) -> "Settings":
         if (
@@ -272,6 +417,23 @@ class Settings(BaseSettings):
             raise ValueError(
                 "AUDIT_DATABASE_MAX_POOL_SIZE must be greater than or equal "
                 "to AUDIT_DATABASE_MIN_POOL_SIZE"
+            )
+        if self.APP_DATABASE_MAX_POOL_SIZE < self.APP_DATABASE_MIN_POOL_SIZE:
+            raise ValueError(
+                "APP_DATABASE_MAX_POOL_SIZE must be greater than or equal "
+                "to APP_DATABASE_MIN_POOL_SIZE"
+            )
+        if self.SESSION_PASSWORD_MAX_LENGTH < self.SESSION_PASSWORD_MIN_LENGTH:
+            raise ValueError(
+                "SESSION_PASSWORD_MAX_LENGTH must be greater than or equal "
+                "to SESSION_PASSWORD_MIN_LENGTH"
+            )
+        if self.SESSION_COOKIE_NAME == self.SESSION_CSRF_COOKIE_NAME:
+            raise ValueError("Session and CSRF cookies must use distinct names")
+        if self.APP_UPLOAD_CHUNK_OVERLAP_CHARS >= self.APP_UPLOAD_CHUNK_MAX_CHARS:
+            raise ValueError(
+                "APP_UPLOAD_CHUNK_OVERLAP_CHARS must be less than "
+                "APP_UPLOAD_CHUNK_MAX_CHARS"
             )
         if self.POLICY_DATABASE_MAX_POOL_SIZE < self.POLICY_DATABASE_MIN_POOL_SIZE:
             raise ValueError(
@@ -321,29 +483,107 @@ class Settings(BaseSettings):
                     "OIDC MFA enforcement requires at least one accepted AMR or ACR value"
                 )
         if self.ENVIRONMENT == "production":
-            if not self.OIDC_ENABLED:
-                raise ValueError("FATAL: OIDC_ENABLED must be true in production!")
-            for name, value in (
-                ("OIDC_ISSUER_URL", self.OIDC_ISSUER_URL),
-                (
-                    "OIDC_DISCOVERY_URL",
-                    self.OIDC_DISCOVERY_URL
-                    or f"{self.OIDC_ISSUER_URL.rstrip('/')}/.well-known/openid-configuration",
-                ),
-            ):
-                parsed = urlparse(value)
-                if parsed.scheme != "https" or not parsed.netloc:
+            if self.GUEST_ACCESS_ENABLED:
+                raise ValueError(
+                    "FATAL: GUEST_ACCESS_ENABLED removes user accountability and "
+                    "is not permitted in production!"
+                )
+            if not (self.SESSION_AUTH_ENABLED or self.OIDC_ENABLED):
+                raise ValueError(
+                    "FATAL: At least one trusted authentication mode is required "
+                    "in production!"
+                )
+            if self.OIDC_ENABLED:
+                for name, value in (
+                    ("OIDC_ISSUER_URL", self.OIDC_ISSUER_URL),
+                    (
+                        "OIDC_DISCOVERY_URL",
+                        self.OIDC_DISCOVERY_URL
+                        or f"{self.OIDC_ISSUER_URL.rstrip('/')}/.well-known/openid-configuration",
+                    ),
+                ):
+                    parsed = urlparse(value)
+                    if parsed.scheme != "https" or not parsed.netloc:
+                        raise ValueError(
+                            f"FATAL: {name} must be a complete HTTPS URL in production!"
+                        )
+                if not self.OIDC_REQUIRE_MFA:
                     raise ValueError(
-                        f"FATAL: {name} must be a complete HTTPS URL in production!"
+                        "FATAL: OIDC_REQUIRE_MFA must be true in production!"
                     )
-            if not self.OIDC_REQUIRE_MFA:
-                raise ValueError("FATAL: OIDC_REQUIRE_MFA must be true in production!")
+            if self.SESSION_AUTH_ENABLED:
+                if not self.SESSION_COOKIE_SECURE:
+                    raise ValueError(
+                        "FATAL: SESSION_COOKIE_SECURE must be true in production!"
+                    )
+                if (
+                    self.SESSION_CSRF_HMAC_KEY.get_secret_value()
+                    == _DEFAULT_SESSION_CSRF_HMAC_KEY
+                ):
+                    raise ValueError(
+                        "FATAL: Cannot use the default SESSION_CSRF_HMAC_KEY "
+                        "in production!"
+                    )
+                if self.SESSION_CSRF_HMAC_KEY.get_secret_value() in {
+                    self.INTEGRITY_HMAC_KEY.get_secret_value(),
+                    self.AUDIT_HMAC_KEY.get_secret_value(),
+                    self.AUDIT_ANCHOR_HMAC_KEY.get_secret_value(),
+                    self.POLICY_HMAC_KEY.get_secret_value(),
+                }:
+                    raise ValueError(
+                        "FATAL: SESSION_CSRF_HMAC_KEY must not reuse another "
+                        "application HMAC key!"
+                    )
             if self.PLANNER_HEURISTIC_MODE:
                 raise ValueError(
                     "FATAL: Cannot run PLANNER_HEURISTIC_MODE=true in production!"
                 )
             if not self.DATABASE_READONLY:
                 raise ValueError("FATAL: DATABASE_READONLY must be true in production!")
+            if (
+                not self.APP_DATABASE_URL.strip()
+                or not self.APP_DATABASE_MIGRATION_URL.strip()
+            ):
+                raise ValueError(
+                    "FATAL: Application runtime and migration database URLs "
+                    "are required in production!"
+                )
+            if self.APP_DATABASE_SSL_MODE == "disable":
+                raise ValueError(
+                    "FATAL: APP_DATABASE_SSL_MODE must require TLS in production!"
+                )
+            app_runtime_target = _postgres_target(self.APP_DATABASE_URL)
+            app_migration_target = _postgres_target(self.APP_DATABASE_MIGRATION_URL)
+            if app_runtime_target != app_migration_target:
+                raise ValueError(
+                    "FATAL: Application runtime and migration URLs must target "
+                    "the same application database!"
+                )
+            if app_runtime_target in {
+                _postgres_target(self.DATABASE_URL),
+                _postgres_target(self.AUDIT_DATABASE_URL),
+            }:
+                raise ValueError(
+                    "FATAL: The application database must be isolated from the "
+                    "institutional and audit databases!"
+                )
+            app_database_urls = {
+                "APP_DATABASE_URL": self.APP_DATABASE_URL,
+                "APP_DATABASE_MIGRATION_URL": self.APP_DATABASE_MIGRATION_URL,
+            }
+            for name, value in app_database_urls.items():
+                normalized = value.replace(
+                    "postgresql+asyncpg://", "postgresql://", 1
+                )
+                parsed = urlparse(normalized)
+                if (
+                    parsed.scheme not in {"postgresql", "postgres"}
+                    or not parsed.netloc
+                    or not parsed.path.strip("/")
+                ):
+                    raise ValueError(
+                        f"FATAL: {name} must be a complete PostgreSQL URL!"
+                    )
             if not self.POLICY_REPOSITORY_REQUIRED:
                 raise ValueError(
                     "FATAL: POLICY_REPOSITORY_REQUIRED must be true in production!"
@@ -451,6 +691,19 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "FATAL: AUDIT_DATABASE_URL must be a complete PostgreSQL URL!"
                 )
+            database_users = {
+                _postgres_username(self.APP_DATABASE_URL),
+                _postgres_username(self.APP_DATABASE_MIGRATION_URL),
+                _postgres_username(self.DATABASE_URL),
+                _postgres_username(self.AUDIT_DATABASE_URL),
+                _postgres_username(self.POLICY_DATABASE_READ_URL),
+                _postgres_username(self.POLICY_DATABASE_WRITE_URL),
+            }
+            if None in database_users or len(database_users) != 6:
+                raise ValueError(
+                    "FATAL: Application, contract, audit, and policy database "
+                    "credentials must all use distinct roles!"
+                )
             if self.AUDIT_HMAC_KEY.get_secret_value() == _DEFAULT_AUDIT_HMAC_KEY:
                 raise ValueError(
                     "FATAL: Cannot use the default AUDIT_HMAC_KEY in production!"
@@ -544,6 +797,11 @@ class Settings(BaseSettings):
                 )
             if not self.LANGFUSE_TRACING_ENABLED:
                 raise ValueError("FATAL: LANGFUSE_TRACING_ENABLED must be true in production!")
+            if self.LANGFUSE_CONTENT_CAPTURE != "redacted":
+                raise ValueError(
+                    "FATAL: LANGFUSE_CONTENT_CAPTURE must be 'redacted' in production; "
+                    "traces must not carry institutional content!"
+                )
             if self.LANGFUSE_SAMPLE_RATE != 1.0:
                 raise ValueError(
                     "FATAL: LANGFUSE_SAMPLE_RATE must be 1.0 in production so "

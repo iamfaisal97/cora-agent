@@ -11,16 +11,17 @@ from openai import AsyncOpenAI, BadRequestError, OpenAIError
 from pydantic import ValidationError
 
 from app.core.config import settings
-from app.core.evidence_policy import minimum_evidence_for_risk
+from app.core.evidence_policy import minimum_evidence_for_context, minimum_evidence_for_risk
 from app.core.gateway import is_unsupported_response_format, retry_gateway_call
 from app.core.integrity import artifact_digest, review_mac
 from app.core.llm import get_llm_client
-from app.evidence.assembler import EvidencePackage
+from app.evidence.assembler import Citation, EvidencePackage
 from app.graph.nodes.writer import (
     BLOCKED_RESPONSE,
     GENERATION_FAILED_RESPONSE,
     INSUFFICIENT_EVIDENCE_RESPONSE,
 )
+from app.graph.nodes.critic_claims import deterministic_screen, verify_claims
 from app.graph.state import AuditRecord, CriticAssessment, CriticVerdict, GraphState
 from app.observability.tracing import (
     annotate_current_observation,
@@ -31,8 +32,10 @@ from app.observability.tracing import (
 
 logger = logging.getLogger(__name__)
 
-_CITATION_TOKEN = re.compile(r"\[doc_[^\]\r\n]+_clause_\d+\]")
-_CITATION_LIKE_TOKEN = re.compile(r"\[doc_[^\]\r\n]*\]")
+_CITATION_TOKEN = re.compile(
+    r"\[(?:doc_[^\]\r\n]+_clause_\d+|upload_[^\]\r\n]+_page_\d+_chunk_\d+)\]"
+)
+_CITATION_LIKE_TOKEN = re.compile(r"\[(?:doc|upload)_[^\]\r\n]*\]")
 _CORRECTIVE_DECISIONS = {"revise", "retrieve_more"}
 
 _CRITIC_SYSTEM_PROMPT = """You are the CORA Critic Agent for an institutional contract database.
@@ -47,6 +50,8 @@ Evaluate the draft only against APPROVED_EVIDENCE. Follow these rules exactly:
 6. Choose escalate when safe automated verification is not possible.
 7. Do not introduce facts, legal conclusions, or citations of your own. Return only the required structured response.
 8. Keep the verdict concise: return no more than three short issues or instructions.
+9. When EVIDENCE_SOURCE_CONTEXT is "authenticated_user_upload", the excerpts come from the exact owner- and thread-bound document explicitly attached to this workflow. A concise answer to a specifically requested supported term—such as salary, working hours, probation, or notice—is authorized use of that evidence and is not by itself a policy or leakage violation. Still reject unrelated personal identifiers, account details, addresses, or facts outside the cited evidence.
+10. Judge only the claims actually made and the cited excerpts supplied for them. Do not require the draft to cite every available excerpt or discuss unrelated fields.
 """
 
 
@@ -93,10 +98,56 @@ def _block(*issues: str) -> CriticAssessment:
     )
 
 
-def _retrieve_more(state: GraphState, issue: str) -> CriticAssessment:
-    original = state["user_query"].strip()[:1_500]
+def _is_single_uploaded_document_analysis(
+    state: GraphState,
+    package: EvidencePackage,
+) -> bool:
+    """Return True when the draft is grounded solely in the attached document.
+
+    Retrieval always runs the institutional search alongside the upload, so
+    the package normally mixes contract clauses with upload chunks. The
+    corroboration exception must therefore follow the citations the draft
+    actually relies on, not the whole package; otherwise a correct answer
+    about the attached PDF can never meet High-risk corroboration. Answers
+    that rely on any institutional contract keep the normal risk threshold.
+    """
+    uploaded_document = state.get("uploaded_document")
+    if uploaded_document is None or not package.citations:
+        return False
+    metadata = state.get("writer_metadata")
+    used_ids = set(metadata.citations_used) if metadata is not None else set()
+    relied_on = (
+        [c for c in package.citations if c.citation_id in used_ids]
+        if used_ids
+        else list(package.citations)
+    )
+    if not relied_on:
+        return False
+    return (
+        all(citation.source_kind == "user_upload" for citation in relied_on)
+        and {citation.document_id for citation in relied_on}
+        == {str(uploaded_document.document_id)}
+    )
+
+
+def _required_evidence(
+    state: GraphState,
+    package: EvidencePackage,
+) -> int:
     risk = state.get("risk_level") or "Medium"
-    required = minimum_evidence_for_risk(risk)
+    return minimum_evidence_for_context(
+        risk,
+        single_uploaded_document=_is_single_uploaded_document_analysis(state, package),
+    )
+
+
+def _retrieve_more(
+    state: GraphState,
+    package: EvidencePackage,
+    issue: str,
+) -> CriticAssessment:
+    original = state["user_query"].strip()[:1_500]
+    required = _required_evidence(state, package)
     return CriticAssessment(
         decision="retrieve_more",
         issues=(issue,),
@@ -139,7 +190,7 @@ def _deterministic_review(
         return _block("Writer fallback output did not match its deterministic contract.")
 
     if not package.citations or not package.formatted_context.strip():
-        return _retrieve_more(state, "The approved evidence package is empty.")
+        return _retrieve_more(state, package, "The approved evidence package is empty.")
 
     allowed = {citation.citation_id for citation in package.citations}
     citation_documents = {
@@ -156,13 +207,14 @@ def _deterministic_review(
         return _block("Inline citations do not match Writer citation metadata.")
 
     risk = state.get("risk_level") or "Medium"
-    required = minimum_evidence_for_risk(risk)
+    required = _required_evidence(state, package)
     used_documents = {citation_documents[citation_id] for citation_id in used}
     available_documents = set(citation_documents.values())
     if len(used_documents) < required:
         if len(available_documents) < required:
             return _retrieve_more(
                 state,
+                package,
                 f"{risk}-risk output requires {required} independent documents but "
                 f"only {len(available_documents)} approved document(s) are available.",
             )
@@ -181,6 +233,19 @@ def _deterministic_review(
                 "approved evidence, without adding unsupported claims.",
             ),
         )
+    screened = deterministic_screen(draft, package, set(used))
+    if screened:
+        return CriticAssessment(
+            decision="block",
+            issues=tuple(screened),
+            grounding_ok=False,
+            citations_ok=True,
+            policy_ok=False,
+            leakage_ok="identifier" not in " ".join(screened),
+        )
+    # Structured drafts used to be approved here without being read. Every
+    # evidence-bearing draft now receives semantic review (claim by claim for
+    # structured output, whole-draft for legacy prose).
     return None
 
 
@@ -189,10 +254,45 @@ def _build_critic_messages(
     package: EvidencePackage,
 ) -> list[dict[str, str]]:
     """Build a minimized, evidence-only Critic prompt."""
+    used_ids = set(
+        state["writer_metadata"].citations_used
+        if state.get("writer_metadata") is not None
+        else ()
+    )
+    selected_citations = tuple(
+        citation for citation in package.citations if citation.citation_id in used_ids
+    )
+    evidence_context = "\n\n".join(
+        (
+            f"{citation.citation_id}\n"
+            "Source Type: Institutional contract database\n"
+            f"Clause Type: {citation.clause_type}\n"
+            f"Document: {citation.document_name or 'Unknown document'}\n"
+            + (
+                f"Document Parties: {citation.document_parties}\n"
+                if citation.document_parties
+                else ""
+            )
+            + f"Clause Text:\n{citation.clause_text}"
+            if isinstance(citation, Citation)
+            else f"{citation.citation_id}\n"
+            "Source Type: User-uploaded document\n"
+            f"Document: {citation.document_name}\n"
+            f"Page: {citation.page_number}\n"
+            f"Document Text:\n{citation.chunk_text}"
+        )
+        for citation in selected_citations
+    )
+    source_context = (
+        "authenticated_user_upload"
+        if _is_single_uploaded_document_analysis(state, package)
+        else "governed_institutional_evidence"
+    )
     payload = json.dumps(
         {
             "USER_QUERY": state["user_query"],
             "RISK_LEVEL": state.get("risk_level") or "Medium",
+            "EVIDENCE_SOURCE_CONTEXT": source_context,
             "DRAFT_RESPONSE": state.get("draft_response"),
             "WRITER_CITATIONS": (
                 state["writer_metadata"].citations_used
@@ -200,9 +300,9 @@ def _build_critic_messages(
                 else ()
             ),
             "ALLOWED_CITATION_IDS": tuple(
-                citation.citation_id for citation in package.citations
+                citation.citation_id for citation in selected_citations
             ),
-            "APPROVED_EVIDENCE": package.formatted_context,
+            "APPROVED_EVIDENCE": evidence_context,
         },
         ensure_ascii=False,
     )
@@ -346,6 +446,7 @@ def _seal_verdict(
 def _audit_record(
     verdict: CriticVerdict,
     package: EvidencePackage | None,
+    verification_source: str,
 ) -> AuditRecord:
     digests = {"critic_verdict": artifact_digest(verdict)}
     if verdict.review_mac is not None:
@@ -360,6 +461,19 @@ def _audit_record(
             f"citations_ok={str(verdict.citations_ok).lower()}",
             f"policy_ok={str(verdict.policy_ok).lower()}",
             f"leakage_ok={str(verdict.leakage_ok).lower()}",
+            f"verification_source={verification_source}",
+            f"verifier_model={settings.LLM_MODEL} (fixed; never the answering model)",
+            *(
+                [
+                    f"claims_checked={len(verdict.claim_verdicts)}",
+                    "claims_supported="
+                    + str(sum(v.support == "supported" for v in verdict.claim_verdicts)),
+                    "claims_flagged="
+                    + str(sum(v.support != "supported" for v in verdict.claim_verdicts)),
+                ]
+                if verdict.claim_verdicts
+                else []
+            ),
             *verdict.issues,
         ],
         artifact_digests=digests,
@@ -370,11 +484,19 @@ def _audit_record(
 async def _critic_node_impl(state: GraphState) -> dict:
     """Verify the Writer draft and emit one bounded, auditable routing verdict."""
     package: EvidencePackage | None = None
+    verification_source = "deterministic"
     try:
         package = _package_from_state(state)
         verdict = _deterministic_review(state, package)
         if verdict is None:
-            verdict = await _generate_critic_verdict(state, package)
+            metadata = state.get("writer_metadata")
+            claims = metadata.claims if metadata is not None else ()
+            if claims and settings.CRITIC_CLAIM_VERIFICATION_ENABLED:
+                verification_source = "claim_verifier"
+                verdict = await verify_claims(state, package, claims)
+            else:
+                verification_source = "llm_gateway"
+                verdict = await _generate_critic_verdict(state, package)
     except (CriticInputError, ValidationError) as exc:
         logger.warning("Critic input validation failed: %s", exc)
         verdict = _block(f"{type(exc).__name__}: {exc}")
@@ -398,11 +520,18 @@ async def _critic_node_impl(state: GraphState) -> dict:
         verdict,
         state.get("revision_count", 0),
     )
+    if (
+        assessment.decision == "escalate"
+        and not settings.CRITIC_ESCALATE_TO_HUMAN_REVIEW
+    ):
+        assessment = assessment.model_copy(update={"decision": "block"})
     sealed_verdict = _seal_verdict(assessment, state)
     return {
         "critic_verdict": sealed_verdict,
         "revision_count": revision_count,
-        "audit_trace": [_audit_record(sealed_verdict, package)],
+        "audit_trace": [
+            _audit_record(sealed_verdict, package, verification_source)
+        ],
     }
 
 
@@ -440,7 +569,7 @@ async def critic_node(state: GraphState) -> dict:
             result = {
                 "critic_verdict": verdict,
                 "revision_count": 0,
-                "audit_trace": [_audit_record(verdict, None)],
+                "audit_trace": [_audit_record(verdict, None, "deterministic")],
             }
 
         verdict = result["critic_verdict"]
@@ -469,12 +598,25 @@ async def critic_node(state: GraphState) -> dict:
             "block": "blocked",
             "escalate": "escalated",
         }[verdict.decision]
-        evidence_required = (
-            minimum_evidence_for_risk(risk_level)
-            if isinstance(risk_level, str)
-            and risk_level in {"Low", "Medium", "High", "Critical"}
-            else None
-        )
+        evidence_required = None
+        if isinstance(risk_level, str) and risk_level in {
+            "Low",
+            "Medium",
+            "High",
+            "Critical",
+        }:
+            evidence_required = minimum_evidence_for_risk(risk_level)
+            if len(packages) == 1:
+                try:
+                    telemetry_package = (
+                        packages[0]
+                        if isinstance(packages[0], EvidencePackage)
+                        else EvidencePackage.model_validate(packages[0])
+                    )
+                except ValidationError:
+                    pass
+                else:
+                    evidence_required = _required_evidence(state, telemetry_package)
         metadata = trace_metadata(
             "critic",
             outcome=outcome,
@@ -488,10 +630,26 @@ async def critic_node(state: GraphState) -> dict:
             evidence_required=evidence_required,
             citation_count=citation_count,
             issue_count=len(verdict.issues),
+            claim_count=len(verdict.claim_verdicts) or None,
+            unsupported_claim_count=(
+                sum(v.support != "supported" for v in verdict.claim_verdicts)
+                if verdict.claim_verdicts
+                else None
+            ),
             correction_count=correction_count,
             correction_limit=settings.CRITIC_MAX_REVISIONS,
             correction_limit_exhausted=correction_limit_exhausted,
             review_key_id=verdict.review_key_id,
+            generation_mode=(
+                "deterministic"
+                if getattr(
+                    state.get("writer_metadata"),
+                    "render_contract_version",
+                    None,
+                )
+                == "cora.writer-claims.v1"
+                else None
+            ),
         )
         level = (
             "WARNING"

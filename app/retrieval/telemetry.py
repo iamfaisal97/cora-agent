@@ -73,3 +73,15 @@ def retrieval_failure_metadata(
         retrieval_strategy=strategy,
         result_count=0,
     )
+
+
+def retrieval_request_view(request: GovernedRetrievalRequest) -> dict[str, object]:
+    """Readable filters for content-capture tracing (never exported redacted)."""
+    return {
+        "query": request.query,
+        "clause_types": list(request.clause_types),
+        "vendors": list(request.vendors),
+        "document_ids": list(request.document_ids),
+        "expiring_before": str(request.expiring_before) if request.expiring_before else None,
+        "limit": request.limit,
+    }

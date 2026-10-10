@@ -223,7 +223,10 @@ async def test_structured_search_maps_rows_and_binds_limit(monkeypatch):
     assert [record.id for record in records] == [1, 2]
     assert records[0].distance is None
     query, params = fake_pool._connection.queries[0]
-    assert "ORDER BY document_id, clause_type, id" in query
+    assert (
+        "ORDER BY document_id, CASE clause_type WHEN 'Parties' THEN 0 "
+        "WHEN 'Document Name' THEN 1 ELSE 2 END, clause_type, id"
+    ) in query
     assert params == (["termination"], 3, 7)
 
 

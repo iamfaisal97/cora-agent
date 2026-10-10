@@ -20,6 +20,19 @@ GOVERNANCE_REJECTION_RESPONSE = (
     "Your request could not be processed because authorization or governance "
     "requirements were not satisfied."
 )
+# A Planner failure is a service fault, not a policy decision: telling the user
+# their access was refused would be wrong, and a retry usually succeeds.
+PLANNING_FAILED_RESPONSE = (
+    "The contract answer service is temporarily unavailable. Please try again."
+)
+
+
+def _planning_failed(state: GraphState) -> bool:
+    try:
+        planning = PlanningMetadata.model_validate(state.get("planning_metadata"))
+    except (ValidationError, AttributeError, TypeError):
+        return False
+    return planning.status == "failed"
 
 
 def _rejection_reasons(state: GraphState) -> list[str]:
@@ -97,7 +110,11 @@ async def governance_rejection_node(state: GraphState) -> dict:
         "draft_response": None,
         "writer_metadata": None,
         "critic_verdict": None,
-        "final_response": GOVERNANCE_REJECTION_RESPONSE,
+        "final_response": (
+            PLANNING_FAILED_RESPONSE
+            if _planning_failed(state)
+            else GOVERNANCE_REJECTION_RESPONSE
+        ),
         "audit_trace": [
             AuditRecord(
                 node_name="governance_rejection",

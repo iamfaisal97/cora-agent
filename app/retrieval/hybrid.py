@@ -7,7 +7,7 @@ import asyncio
 from app.observability.tracing import observed_operation, trace_metadata
 from app.retrieval.models import ContractClauseRecord, GovernedRetrievalRequest
 from app.retrieval.semantic import semantic_search
-from app.retrieval.structured import lexical_search
+from app.retrieval.structured import CLAUSE_TABLE, lexical_search
 from app.retrieval.telemetry import retrieval_result_metadata
 
 
@@ -27,11 +27,14 @@ def _rrf_scores(
 
 async def hybrid_search(
     request: GovernedRetrievalRequest,
+    *,
+    table: str = CLAUSE_TABLE,
+    any_term: bool = False,
 ) -> list[ContractClauseRecord]:
     """Fuse governed lexical and semantic rankings using Reciprocal Rank Fusion."""
     lexical_records, semantic_records = await asyncio.gather(
-        lexical_search(request),
-        semantic_search(request),
+        lexical_search(request, table=table, any_term=any_term),
+        semantic_search(request, table=table),
     )
 
     overlap_count = len(

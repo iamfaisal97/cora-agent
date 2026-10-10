@@ -26,7 +26,8 @@ from app.observability.tracing import (
 
 
 CRITIC_BLOCKED_RESPONSE = (
-    "I can’t return this contract response because it did not pass verification."
+    "I couldn’t safely complete this contract request. Please try again or contact "
+    "support if the problem continues."
 )
 logger = logging.getLogger(__name__)
 

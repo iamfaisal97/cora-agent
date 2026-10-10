@@ -298,3 +298,19 @@ async def test_governance_does_not_swallow_cancellation(monkeypatch):
                 "retrieval_constraints": RetrievalConstraints(),
             }
         )
+
+
+# ── Deployed policy ─────────────────────────────────────────────────────────
+
+def test_deployed_policy_grants_every_role_unrestricted_access():
+    """Documents the current deployment choice in app/governance/policies.yaml."""
+    import yaml
+    from pathlib import Path
+
+    deployed = yaml.safe_load(
+        (Path(__file__).parents[1] / "app" / "governance" / "policies.yaml").read_text()
+    )
+    rules = [*deployed["roles"].values(), deployed["default"]]
+    assert set(deployed["roles"]) == {"faculty", "research_services", "procurement", "legal"}
+    assert all(rule["department_scope"] == "all" for rule in rules)
+    assert all(rule["max_sensitivity"] == "restricted" for rule in rules)
