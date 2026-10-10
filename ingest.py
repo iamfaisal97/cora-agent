@@ -2,10 +2,15 @@
 """Ingest CUAD clause annotations into PostgreSQL + pgvector.
 
 The CUAD ``master_clauses.csv`` file is a wide table: each source document is
-one row and each ``*-Answer`` column contains the extracted text for one field.
-This script normalizes that shape to one row per populated answer, embeds the
-normalized text through an OpenAI-compatible gateway, and upserts the results
-into ``contract_clauses``.
+one row, and each clause category is a column pair. The base column (e.g.
+``Termination For Convenience``) holds the extracted contract language as a
+list of text spans; the ``*-Answer`` column holds only CUAD's normalized
+answer (``Yes``, a date such as ``7/27/97``, ``perpetual``). The contract
+language is stored as ``clause_text`` because it is what the Writer quotes and
+what search embeds; the normalized answer is kept in ``answer_label``. This
+script normalizes the table to one row per populated answer, embeds the clause
+text through an OpenAI-compatible gateway, and upserts the results into
+``contract_clauses``.
 
 The script is intentionally separate from the application runtime. Ingestion
 requires a database credential with write access; the application should use a
@@ -32,7 +37,9 @@ Optional environment variables:
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
+import calendar
 import csv
 import hashlib
 import json
@@ -42,9 +49,9 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -144,6 +151,81 @@ def _document_id(filename: str) -> str:
     return hashlib.sha256(filename.encode("utf-8")).hexdigest()[:32]
 
 
+# Governance metadata is mandatory for retrieval: app/retrieval/structured.py
+# maps an unknown or missing 'sensitivity' to -1 and excludes the row rather
+# than silently widening the caller's scope. Rows ingested without these keys
+# are therefore invisible to every user, so ingestion must always supply them.
+# Department names are drawn from app/governance/identity_catalog.yaml so that
+# the roles defined in app/governance/policies.yaml actually match real rows.
+GOVERNED_DEPARTMENTS: tuple[str, ...] = (
+    "Finance",
+    "Human Resources",
+    "Legal",
+    "Procurement",
+    "Research",
+)
+GOVERNED_SENSITIVITY = "public"
+
+
+def governance_metadata(document_id: str) -> dict[str, str]:
+    """Assign stable governance metadata for one source document.
+
+    The department is a deterministic function of ``document_id`` so every
+    clause of a contract lands in the same department, and re-running
+    ingestion or the backfill reproduces identical assignments.
+    """
+    digest = hashlib.sha256(f"department:{document_id}".encode("utf-8")).digest()
+    index = int.from_bytes(digest[:8], "big") % len(GOVERNED_DEPARTMENTS)
+    return {
+        "department": GOVERNED_DEPARTMENTS[index],
+        "sensitivity": GOVERNED_SENSITIVITY,
+    }
+
+
+EXPIRATION_ANSWER_COLUMN = "Expiration Date-Answer"
+_CUAD_DATE = re.compile(
+    r"^\s*(\d{1,2}|\[\s*\])\s*/\s*(\d{1,2}|\[\s*\])\s*/\s*(\d{4}|\d{2})\s*$"
+)
+
+
+def expiration_date(answer: str | None) -> str | None:
+    """Return the ISO date a contract expires, for "expiring before" filters.
+
+    app/retrieval/structured.py filters on ``metadata.expiration_date``. CUAD
+    answers are m/d/yy(yy), "perpetual", relative text, or partly redacted
+    ("[]/[]/2021", "07/[]/2003"). A redacted day or month resolves to the
+    latest possible date, so a filter never claims a contract expires earlier
+    than its text supports. Perpetual, relative or year-redacted answers
+    return None and are simply not matched by date filters.
+    """
+    if not answer:
+        return None
+    match = _CUAD_DATE.match(answer.split(";")[0])
+    if match is None:
+        return None
+    month_raw, day_raw, year_raw = match.groups()
+    year = int(year_raw)
+    if len(year_raw) == 2:
+        year += 1900 if year >= 50 else 2000
+    if not month_raw.isdigit():
+        month, day = 12, 31
+    else:
+        month = int(month_raw)
+        if not 1 <= month <= 12:
+            return None
+        day = int(day_raw) if day_raw.isdigit() else calendar.monthrange(year, month)[1]
+    try:
+        return date(year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def document_expiration_metadata(row: dict[str, str]) -> dict[str, str]:
+    """Document-level expiry, copied onto every clause row of the contract."""
+    expires = expiration_date(_clean_text(row.get(EXPIRATION_ANSWER_COLUMN)))
+    return {"expiration_date": expires} if expires else {}
+
+
 def _answer_columns(headers: Sequence[str]) -> list[tuple[str, str]]:
     """Return (answer-column, corresponding-base-column) pairs."""
     header_set = set(headers)
@@ -165,28 +247,76 @@ def _first_value(row: dict[str, str], *columns: str) -> str | None:
     return None
 
 
+OMITTED_MARKER = "<omitted>"
+# Clause types whose normalized answer is the canonical, human-readable value.
+# For Parties the base spans are loose name fragments ("Inktomi", "Microsoft",
+# "MICROSOFT CORPORATION"), while the answer is the formatted party list.
+NORMALIZED_PRIMARY_CLAUSE_TYPES = frozenset({"Parties"})
+
+
+def _clause_spans(raw: str | None) -> list[str]:
+    """Return the cleaned contract-language spans from a CUAD base column.
+
+    Base columns are Python list literals of extracted spans. CUAD marks gaps
+    inside a span with ``<omitted>``; render those as an ellipsis so the Writer
+    never presents non-contiguous text as one continuous quotation.
+    """
+    if raw is None or not raw.strip():
+        return []
+    try:
+        parsed = ast.literal_eval(raw)
+    except (ValueError, SyntaxError):
+        parsed = [raw]
+    values = parsed if isinstance(parsed, list) else [parsed]
+    spans: list[str] = []
+    for value in values:
+        span = _clean_text(str(value).replace(OMITTED_MARKER, " … "))
+        if span and not _is_placeholder(span) and span not in spans:
+            spans.append(span)
+    return spans
+
+
+def _clause_text(clause_type: str, answer: str, spans: Sequence[str]) -> str:
+    """Build the clause text the Writer and search operate on.
+
+    Prefer the verbatim contract language. When CUAD's normalized answer adds
+    information the language does not state verbatim (for example a date or
+    ``perpetual``), keep it alongside the language rather than instead of it.
+    """
+    if clause_type in NORMALIZED_PRIMARY_CLAUSE_TYPES or not spans:
+        return answer
+    text = " … ".join(spans)
+    if answer.casefold() != "yes" and answer.casefold() not in text.casefold():
+        text = f"{text} (Normalized answer: {answer})"
+    return text
+
+
 def _record_from_answer(
     row: dict[str, str], answer_column: str, base_column: str, source_row: int
 ) -> ClauseRecord | None:
     filename = _clean_text(row.get("Filename"))
-    clause_text = _clean_text(row.get(answer_column))
-    if not filename or not clause_text or _is_placeholder(clause_text):
+    answer = _clean_text(row.get(answer_column))
+    if not filename or not answer or _is_placeholder(answer):
         return None
 
     document_name = _first_value(row, "Document Name-Answer", "Document Name")
     parties = _first_value(row, "Parties-Answer", "Parties")
-    label = _clean_text(row.get(base_column)) or None
     clause_type = ANSWER_SUFFIX.sub("", answer_column).strip()
+    clause_text = _clause_text(clause_type, answer, _clause_spans(row.get(base_column)))
+    label = answer
 
+    document_id = _document_id(filename)
     metadata: dict[str, Any] = {
         "dataset": "CUAD",
         "source": "master_clauses.csv",
         "parties": parties,
         "answer_column": answer_column,
         "base_column": base_column,
+        **governance_metadata(document_id),
+        **document_expiration_metadata(row),
     }
     return ClauseRecord(
-        document_id=_document_id(filename),
+        document_id=document_id,
         filename=filename,
         document_name=document_name,
         clause_type=clause_type,
@@ -297,6 +427,22 @@ def _request_embeddings(
     raise RuntimeError(f"Embedding request failed after {retries + 1} attempts: {last_error}")
 
 
+CONTEXT_LENGTH_ERROR = "maximum context length"
+MIN_EMBEDDING_CHARS = 200
+
+
+def _shorten_for_embedding(text: str) -> str:
+    """Drop the last fifth of an embedding input that exceeded the token limit.
+
+    Character caps cannot guarantee a token budget: dense legal text (all-caps
+    passages, ``[*]`` redactions, numbers) can exceed the model's 512-token
+    window well within EMBEDDING_MAX_CHARS. Only the text sent for embedding
+    is shortened; the stored clause_text remains complete.
+    """
+    body = text.removesuffix(" …")
+    return body[: int(len(body) * 0.8)].rstrip() + " …"
+
+
 def _request_embeddings_resilient(
     texts: Sequence[str], *, api_key: str, base_url: str, model: str,
     expected_dimensions: int, timeout: float, retries: int,
@@ -305,8 +451,10 @@ def _request_embeddings_resilient(
 
     Gateways commonly impose a total-token or request-body limit that is not
     visible from the nominal item batch size. A 400 response for a multi-item
-    request is therefore retried as smaller requests. A single-item failure is
-    raised unchanged so the caller can identify the offending source record.
+    request is therefore retried as smaller requests. A single item that
+    exceeds the model's context window is progressively shortened; any other
+    single-item failure is raised unchanged so the caller can identify the
+    offending source record.
     """
     try:
         return _request_embeddings(
@@ -319,7 +467,25 @@ def _request_embeddings_resilient(
             retries=retries,
         )
     except RuntimeError as exc:
-        if len(texts) <= 1 or "HTTP 400" not in str(exc):
+        message = str(exc)
+        if len(texts) == 1 and "HTTP 400" in message and CONTEXT_LENGTH_ERROR in message:
+            shortened = _shorten_for_embedding(texts[0])
+            if len(shortened) < MIN_EMBEDDING_CHARS:
+                raise
+            LOGGER.warning(
+                "Embedding input exceeded the model context; retrying with %d characters",
+                len(shortened),
+            )
+            return _request_embeddings_resilient(
+                [shortened],
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                expected_dimensions=expected_dimensions,
+                timeout=timeout,
+                retries=retries,
+            )
+        if len(texts) <= 1 or "HTTP 400" not in message:
             raise
         midpoint = len(texts) // 2
         LOGGER.warning("Embedding gateway rejected batch of %d; splitting it", len(texts))

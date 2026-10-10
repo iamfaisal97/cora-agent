@@ -57,6 +57,7 @@ def _review_content(state: Mapping[str, Any]) -> dict[str, object]:
         "user_context": state.get("user_context"),
         "retrieval_constraints": state.get("retrieval_constraints"),
         "governance_metadata": state.get("governance_metadata"),
+        "uploaded_document": state.get("uploaded_document"),
         "evidence_packages": state.get("evidence_packages"),
         "draft_response": state.get("draft_response"),
         "writer_metadata": state.get("writer_metadata"),

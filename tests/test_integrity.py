@@ -131,3 +131,20 @@ def test_review_mac_changes_when_active_policy_binding_changes():
         key=_KEY,
         key_id=_KEY_ID,
     )
+
+
+def test_review_mac_binds_the_claimed_upload_reference():
+    original = _review_state()
+    original["uploaded_document"] = {
+        "document_id": "00000000-0000-0000-0000-000000000001",
+        "trace_id": "00000000-0000-0000-0000-000000000002",
+        "content_sha256": "c" * 64,
+    }
+    changed = deepcopy(original)
+    changed["uploaded_document"]["content_sha256"] = "d" * 64
+
+    assert review_mac(original, key=_KEY, key_id=_KEY_ID) != review_mac(
+        changed,
+        key=_KEY,
+        key_id=_KEY_ID,
+    )

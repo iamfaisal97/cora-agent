@@ -35,20 +35,20 @@ async def _initialize_connection(connection: asyncpg.Connection) -> None:
     if not table_exists:
         raise RuntimeError("Required contract_clauses table is missing")
 
+    # Every table retrieval reads must be read-only for this role; the
+    # full-text passage table is optional (absent until it is loaded).
     mutation_privileges = await connection.fetchval(
         """
         SELECT COALESCE(
-            array_agg(privilege ORDER BY privilege),
+            array_agg(searched.name || ':' || privilege ORDER BY searched.name, privilege),
             ARRAY[]::text[]
         )
-        FROM unnest(
+        FROM unnest(ARRAY['contract_clauses', 'contract_passages']) AS searched(name)
+        CROSS JOIN unnest(
             ARRAY['DELETE', 'INSERT', 'REFERENCES', 'TRIGGER', 'TRUNCATE', 'UPDATE']
         ) AS requested(privilege)
-        WHERE has_table_privilege(
-            current_user,
-            'contract_clauses',
-            privilege
-        )
+        WHERE to_regclass(searched.name) IS NOT NULL
+          AND has_table_privilege(current_user, searched.name, privilege)
         """
     )
     if mutation_privileges:

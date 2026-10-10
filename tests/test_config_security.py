@@ -10,7 +10,17 @@ _PRODUCTION_BASE = {
     "OIDC_ISSUER_URL": "https://identity.example/realms/cora",
     "OIDC_AUDIENCE": "cora-api",
     "OIDC_REQUIRED_TENANT": "institution-tenant",
+    "SESSION_AUTH_ENABLED": True,
+    "SESSION_COOKIE_SECURE": True,
+    "SESSION_CSRF_HMAC_KEY": "production-session-csrf-key-with-32-bytes-minimum",
     "PLANNER_HEURISTIC_MODE": False,
+    "APP_DATABASE_URL": (
+        "postgresql+asyncpg://cora_app_runtime:secret@localhost:5432/cora_app"
+    ),
+    "APP_DATABASE_MIGRATION_URL": (
+        "postgresql+asyncpg://cora_app_migrator:secret@localhost:5432/cora_app"
+    ),
+    "APP_DATABASE_SSL_MODE": "require",
     "POLICY_REPOSITORY_REQUIRED": True,
     "POLICY_ALLOW_YAML_FALLBACK": False,
     "POLICY_DATABASE_READ_URL": (

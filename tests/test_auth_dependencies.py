@@ -1,10 +1,18 @@
 import httpx
 import pytest
 from fastapi import Depends, FastAPI
+from datetime import UTC, datetime
+from uuid import uuid4
 
-from app.auth.dependencies import get_authenticated_user, get_oidc_verifier
+from app.application.models import ApplicationUser
+from app.auth.dependencies import (
+    get_authenticated_user,
+    get_oidc_verifier,
+    get_session_authenticator,
+)
 from app.auth.models import AuthenticatedPrincipal
 from app.auth.oidc import IdentityProviderUnavailable, TokenVerificationError
+from app.auth.session import SessionAuthenticationError
 from app.core.config import settings
 from app.graph.state import UserContext
 
@@ -29,13 +37,43 @@ class _Verifier:
         )
 
 
-def _app(verifier: _Verifier | None) -> FastAPI:
+class _SessionAuthenticator:
+    def __init__(self):
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        self.user = ApplicationUser(
+            user_id=uuid4(),
+            username_normalized="alice",
+            display_name="Alice",
+            password_hash="$argon2id$" + "x" * 40,
+            governance_roles=("legal",),
+            application_roles=("chat_user",),
+            department="Legal",
+            tenant_id="institution-tenant",
+            created_at=now,
+            updated_at=now,
+        )
+
+    async def authenticate(self, token):
+        if token != "valid-session":
+            raise SessionAuthenticationError("invalid")
+        return self.user
+
+
+def _app(
+    verifier: _Verifier | None,
+    authenticator: _SessionAuthenticator | None = None,
+) -> FastAPI:
     app = FastAPI()
     if verifier is not None:
         async def verifier_override():
             return verifier
 
         app.dependency_overrides[get_oidc_verifier] = verifier_override
+    if authenticator is not None:
+        async def authenticator_override():
+            return authenticator
+
+        app.dependency_overrides[get_session_authenticator] = authenticator_override
 
     @app.get("/protected")
     async def protected(
@@ -104,3 +142,34 @@ async def test_dependency_reports_identity_provider_outage_generically(monkeypat
         "detail": "Institutional authentication is temporarily unavailable."
     }
     assert "internal identity provider detail" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_session_identity_maps_database_roles_without_effective_scope(monkeypatch):
+    monkeypatch.setattr(settings, "SESSION_AUTH_ENABLED", True)
+    transport = httpx.ASGITransport(app=_app(None, _SessionAuthenticator()))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        client.cookies.set(settings.SESSION_COOKIE_NAME, "valid-session")
+        response = await client.get("/protected")
+
+    assert response.status_code == 200
+    assert response.json()["roles"] == ["legal"]
+    assert response.json()["department"] == "Legal"
+    assert response.json()["access_scope"] is None
+
+
+@pytest.mark.asyncio
+async def test_multiple_authentication_methods_are_rejected(monkeypatch):
+    monkeypatch.setattr(settings, "SESSION_AUTH_ENABLED", True)
+    monkeypatch.setattr(settings, "OIDC_ENABLED", True)
+    transport = httpx.ASGITransport(
+        app=_app(_Verifier(), _SessionAuthenticator())
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        client.cookies.set(settings.SESSION_COOKIE_NAME, "valid-session")
+        response = await client.get(
+            "/protected",
+            headers={"authorization": "Bearer valid"},
+        )
+
+    assert response.status_code == 400

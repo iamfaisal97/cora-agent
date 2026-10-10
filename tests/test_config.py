@@ -11,7 +11,17 @@ def _production_settings(**overrides) -> dict:
         "OIDC_ISSUER_URL": "https://identity.example/realms/cora",
         "OIDC_AUDIENCE": "cora-api",
         "OIDC_REQUIRED_TENANT": "institution-tenant",
+        "SESSION_AUTH_ENABLED": True,
+        "SESSION_COOKIE_SECURE": True,
+        "SESSION_CSRF_HMAC_KEY": "production-session-csrf-key-with-32-bytes-minimum",
         "DATABASE_READONLY": True,
+        "APP_DATABASE_URL": (
+            "postgresql+asyncpg://cora_app_runtime:secret@localhost:5432/cora_app"
+        ),
+        "APP_DATABASE_MIGRATION_URL": (
+            "postgresql+asyncpg://cora_app_migrator:secret@localhost:5432/cora_app"
+        ),
+        "APP_DATABASE_SSL_MODE": "require",
         "PLANNER_HEURISTIC_MODE": False,
         "POLICY_REPOSITORY_REQUIRED": True,
         "POLICY_ALLOW_YAML_FALLBACK": False,
@@ -72,13 +82,51 @@ def test_development_defaults_use_explicit_planner_heuristic_mode():
     assert configured.EMBEDDING_DIMENSIONS == 1024
     assert configured.LANGFUSE_TRACING_ENABLED is False
     assert configured.AUDIT_DATABASE_URL == ""
+    assert configured.APP_DATABASE_URL == ""
+    assert configured.APP_DATABASE_MIGRATION_URL == ""
     assert configured.OIDC_ENABLED is False
 
 
-def test_production_requires_oidc_authentication_boundary():
-    values = _production_settings(OIDC_ENABLED=False)
-    with pytest.raises(ValidationError, match="OIDC_ENABLED"):
+def test_production_requires_at_least_one_authentication_boundary():
+    values = _production_settings(
+        OIDC_ENABLED=False,
+        SESSION_AUTH_ENABLED=False,
+    )
+    with pytest.raises(ValidationError, match="authentication mode"):
         Settings(_env_file=None, **values)
+
+
+def test_production_accepts_session_authentication_without_oidc():
+    configured = Settings(
+        _env_file=None,
+        **_production_settings(OIDC_ENABLED=False),
+    )
+
+    assert configured.SESSION_AUTH_ENABLED is True
+    assert configured.OIDC_ENABLED is False
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"SESSION_COOKIE_SECURE": False}, "SESSION_COOKIE_SECURE"),
+        (
+            {"SESSION_CSRF_HMAC_KEY": "dev-only-session-csrf-key-change-me"},
+            "SESSION_CSRF_HMAC_KEY",
+        ),
+        (
+            {
+                "SESSION_CSRF_HMAC_KEY": (
+                    "production-integrity-key-with-32-bytes-minimum"
+                )
+            },
+            "must not reuse",
+        ),
+    ],
+)
+def test_production_rejects_insecure_session_configuration(override, message):
+    with pytest.raises(ValidationError, match=message):
+        Settings(_env_file=None, **_production_settings(**override))
 
 
 @pytest.mark.parametrize(
@@ -134,6 +182,36 @@ def test_production_rejects_insecure_policy_control_plane(override, message):
     [
         ({"PLANNER_HEURISTIC_MODE": True}, "PLANNER_HEURISTIC_MODE"),
         ({"DATABASE_READONLY": False}, "DATABASE_READONLY"),
+        ({"APP_DATABASE_URL": ""}, "Application runtime and migration"),
+        ({"APP_DATABASE_MIGRATION_URL": ""}, "Application runtime and migration"),
+        ({"APP_DATABASE_SSL_MODE": "disable"}, "APP_DATABASE_SSL_MODE"),
+        (
+            {
+                "APP_DATABASE_URL": (
+                    "postgresql+asyncpg://cora_app_runtime:secret@localhost:5432/contractdb"
+                ),
+                "APP_DATABASE_MIGRATION_URL": (
+                    "postgresql+asyncpg://cora_app_migrator:secret@localhost:5432/contractdb"
+                ),
+            },
+            "application database must be isolated",
+        ),
+        (
+            {
+                "APP_DATABASE_MIGRATION_URL": (
+                    "postgresql+asyncpg://cora_app_migrator:secret@localhost:5432/other_app"
+                )
+            },
+            "same application database",
+        ),
+        (
+            {
+                "APP_DATABASE_MIGRATION_URL": (
+                    "postgresql+asyncpg://cora_app_runtime:secret@localhost:5432/cora_app"
+                )
+            },
+            "distinct roles",
+        ),
         (
             {"INTEGRITY_HMAC_KEY": "dev-only-integrity-hmac-key-change-me"},
             "INTEGRITY_HMAC_KEY",
@@ -232,6 +310,13 @@ def test_production_rejects_unsafe_or_incomplete_configuration(
         {"LLM_TIMEOUT_SECONDS": 301},
         {"DATABASE_CONNECT_TIMEOUT_SECONDS": 0},
         {"DATABASE_COMMAND_TIMEOUT_SECONDS": 301},
+        {"APP_DATABASE_CONNECT_TIMEOUT_SECONDS": 0},
+        {"APP_DATABASE_COMMAND_TIMEOUT_SECONDS": 301},
+        {"APP_DATABASE_MIN_POOL_SIZE": 0},
+        {
+            "APP_DATABASE_MIN_POOL_SIZE": 5,
+            "APP_DATABASE_MAX_POOL_SIZE": 4,
+        },
         {"GATEWAY_MAX_ATTEMPTS": 0},
         {"GATEWAY_MAX_ATTEMPTS": 11},
         {"GATEWAY_RETRY_BASE_DELAY_SECONDS": -1},
