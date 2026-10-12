@@ -1,6 +1,6 @@
 """
 Planner Node - Main orchestrator for the retrieval plan. 
-Responsibilities (per cora-agent-architecture.md §Planner Agent):
+Responsibilities (per docs/architecture.md §Planner Agent):
   1. Parse user intent + entities (vendors, clause types, expiry dates).
   2. Detect risk level via the Governance risk classifier — NOT via the LLM.
   3. Select retrieval tool(s): SQL / RAG / hybrid.

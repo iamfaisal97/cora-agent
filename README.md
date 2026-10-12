@@ -353,7 +353,7 @@ CORA keeps two complementary records:
 
 **Author:** Faisal Khan, University of Oulu · **Supervisor:** Prof. Lauri Lovén
 
-For detailed architecture notes, rules and implementation status, see [`AGENTS.md`](AGENTS.md) and [`cora-agent-architecture.md`](cora-agent-architecture.md).
+For detailed architecture notes, rules and implementation status, see [`AGENTS.md`](AGENTS.md) and [`docs/architecture.md`](docs/architecture.md).
 
 ## License
 
