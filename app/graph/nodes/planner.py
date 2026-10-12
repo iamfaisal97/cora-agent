@@ -27,7 +27,15 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator
 from app.core.config import settings
 from app.core.evidence_policy import minimum_evidence_for_risk
 from app.core.gateway import retry_gateway_call
-from app.core.llm import LLMTarget, get_llm_client, model_extra_body, model_json_object_mode, parse_completion, resolved_model_id
+from app.core.llm import (
+    LLMTarget,
+    get_llm_client,
+    llm_timeout,
+    model_extra_body,
+    model_json_object_mode,
+    parse_completion,
+    resolved_model_id,
+)
 from app.governance.risk_classifier import classify_risk
 from app.graph.state import (
     AuditRecord,
@@ -409,7 +417,7 @@ async def _analyze_query(user_query: str, model_id: str | None = None) -> QueryA
             ],
             response_format=QueryAnalysis,
             temperature=0.0,
-            timeout=settings.LLM_TIMEOUT_SECONDS,
+            timeout=llm_timeout(),
             name="analyze-contract-query",
             metadata={"cora_component": "planner"},
         ),

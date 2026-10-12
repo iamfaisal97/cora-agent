@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     # first and is the only model the Critic ever uses.
     LLM_MODEL_CATALOG: list[ModelCatalogEntry] = Field(default_factory=list, max_length=20)
     LLM_TIMEOUT_SECONDS: int = Field(default=60, ge=1, le=300)
+    # Connecting to an unreachable gateway fails fast instead of consuming the
+    # whole request budget; the total timeout above still bounds slow replies.
+    LLM_CONNECT_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=60)
     GATEWAY_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
     GATEWAY_RETRY_BASE_DELAY_SECONDS: float = Field(default=0.25, ge=0, le=60)
     GATEWAY_RETRY_MAX_DELAY_SECONDS: float = Field(default=2.0, ge=0, le=300)

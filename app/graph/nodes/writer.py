@@ -22,7 +22,15 @@ from pydantic import (
 from app.core.config import settings
 from app.core.gateway import is_unsupported_response_format, retry_gateway_call
 from app.core.integrity import artifact_digest
-from app.core.llm import LLMTarget, get_llm_client, model_extra_body, model_json_object_mode, parse_completion, resolved_model_id
+from app.core.llm import (
+    LLMTarget,
+    get_llm_client,
+    llm_timeout,
+    model_extra_body,
+    model_json_object_mode,
+    parse_completion,
+    resolved_model_id,
+)
 from app.evidence.assembler import Citation, EvidencePackage, UploadedDocumentCitation
 from app.graph.state import (
     WriterClaim,
@@ -571,7 +579,7 @@ async def _generate_length_recovery_writer_response(
         response_format=StructuredWriterLLMResponse,
         temperature=0.0,
         max_tokens=recovery_limit,
-        timeout=settings.LLM_TIMEOUT_SECONDS,
+        timeout=llm_timeout(),
         name="recover-grounded-response",
         metadata={"cora_component": "writer", "output_mode": "length_recovery"},
     )
@@ -599,7 +607,7 @@ async def _generate_upload_evidence_recovery_response(
         response_format=StructuredWriterLLMResponse,
         temperature=0.0,
         max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
-        timeout=settings.LLM_TIMEOUT_SECONDS,
+        timeout=llm_timeout(),
         name="recover-uploaded-evidence-response",
         metadata={"cora_component": "writer", "output_mode": "upload_recovery"},
     )
@@ -624,7 +632,7 @@ async def _generate_structured_writer_response(
         response_format=StructuredWriterLLMResponse,
         temperature=0.0,
         max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
-        timeout=settings.LLM_TIMEOUT_SECONDS,
+        timeout=llm_timeout(),
         name="generate-grounded-response",
         metadata={"cora_component": "writer", "output_mode": "json_schema"},
     )
@@ -657,7 +665,7 @@ async def _generate_json_writer_response(
         response_format={"type": "json_object"},
         temperature=0.0,
         max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
-        timeout=settings.LLM_TIMEOUT_SECONDS,
+        timeout=llm_timeout(),
         name="generate-grounded-response",
         metadata={"cora_component": "writer", "output_mode": "json_object"},
     )
@@ -1041,7 +1049,7 @@ async def _recover_writer_format(
             response_format=StructuredWriterLLMResponse,
             temperature=0.0,
             max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
-            timeout=settings.LLM_TIMEOUT_SECONDS,
+            timeout=llm_timeout(),
             name="recover-writer-format",
             metadata={"cora_component": "writer", "output_mode": "format_recovery"},
         )

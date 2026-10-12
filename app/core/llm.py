@@ -15,6 +15,7 @@ from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 from openai import LengthFinishReasonError
 from pydantic import BaseModel, ValidationError
 
@@ -47,6 +48,13 @@ def model_json_object_mode(model_id: str | None) -> bool:
     return False
 
 
+def llm_timeout() -> httpx.Timeout:
+    """Per-request budget: a short connect limit, the full limit for the reply."""
+    return httpx.Timeout(
+        settings.LLM_TIMEOUT_SECONDS, connect=settings.LLM_CONNECT_TIMEOUT_SECONDS
+    )
+
+
 @lru_cache
 def _client_for(model_id: str) -> AsyncOpenAI:
     initialize_tracing()
@@ -58,7 +66,7 @@ def _client_for(model_id: str) -> AsyncOpenAI:
     return AsyncOpenAI(
         api_key=api_key,
         base_url=base_url or None,
-        timeout=settings.LLM_TIMEOUT_SECONDS,
+        timeout=llm_timeout(),
         max_retries=0,
     )
 

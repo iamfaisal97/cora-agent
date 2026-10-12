@@ -7,6 +7,7 @@ from functools import lru_cache
 from pgvector import Vector
 
 from app.core.config import settings
+from app.core.llm import llm_timeout
 from app.core.database import database_pool
 from app.core.embedding_input import embed_within_context
 from app.core.gateway import retry_gateway_call
@@ -36,7 +37,7 @@ def get_embedding_client() -> AsyncOpenAI:
     return AsyncOpenAI(
         api_key=settings.EMBEDDING_API_KEY,
         base_url=settings.EMBEDDING_BASE_URL,
-        timeout=settings.LLM_TIMEOUT_SECONDS,
+        timeout=llm_timeout(),
         max_retries=0,
     )
 

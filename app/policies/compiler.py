@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.core.config import settings
 from app.core.gateway import retry_gateway_call
-from app.core.llm import get_llm_client
+from app.core.llm import get_llm_client, llm_timeout
 from app.core.types import SensitivityLevel
 from app.governance.catalog import IdentityCatalog, load_identity_catalog
 from app.observability.audit.models import AuditActorReference
@@ -94,7 +94,7 @@ async def _extract_chunk(chunk: PolicyTextChunk) -> PolicyChunkExtraction:
             response_format=PolicyChunkExtraction,
             temperature=0.0,
             max_tokens=settings.POLICY_COMPILER_MAX_OUTPUT_TOKENS,
-            timeout=settings.LLM_TIMEOUT_SECONDS,
+            timeout=llm_timeout(),
             name="compile-policy-candidate",
             metadata={"cora_component": "policy"},
         ),

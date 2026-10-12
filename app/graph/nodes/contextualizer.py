@@ -24,7 +24,15 @@ from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.core.gateway import retry_gateway_call
-from app.core.llm import LLMTarget, get_llm_client, model_extra_body, model_json_object_mode, parse_completion, resolved_model_id
+from app.core.llm import (
+    LLMTarget,
+    get_llm_client,
+    llm_timeout,
+    model_extra_body,
+    model_json_object_mode,
+    parse_completion,
+    resolved_model_id,
+)
 from app.graph.state import AuditRecord, ConversationTurn, GraphState
 from app.observability.tracing import annotate_current_observation, trace_metadata
 
@@ -121,7 +129,7 @@ async def _resolve_follow_up(
             ],
             response_format=FollowUpResolution,
             temperature=0.0,
-            timeout=settings.LLM_TIMEOUT_SECONDS,
+            timeout=llm_timeout(),
             name="resolve-follow-up",
             metadata={"cora_component": "contextualizer"},
         ),
