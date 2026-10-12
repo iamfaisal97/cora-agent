@@ -1,4 +1,4 @@
-# CORA — Contract Operations Retrieval Agent
+# CORA — Contract Retrieval Agent
 
 **A governance-first, multi-agent assistant that answers questions about an institutional contract database, and shows its work.**
 
