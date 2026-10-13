@@ -18,7 +18,21 @@ from app.retrieval.models import (
     GovernedRetrievalRequest,
     RetrievalToolInput,
 )
+import app.retrieval.node as retrieval_node_module
 from app.retrieval.node import _deduplicate, _request_from_state, retrieval_node
+
+
+@pytest.fixture(autouse=True)
+def _stub_match_count(monkeypatch):
+    """Unit tests never reach PostgreSQL for the presentation-only count."""
+    calls = []
+
+    async def fake_count(request):
+        calls.append(request)
+        return 42
+
+    monkeypatch.setattr(retrieval_node_module, "count_matching_documents", fake_count)
+    return calls
 
 
 def _make_record(record_id=1, document_id="doc-1"):
@@ -631,3 +645,45 @@ async def test_successful_search_with_no_matches_is_not_a_failure(monkeypatch):
 
     assert result["retrieved_clauses"] == []
     assert result["retrieval_failed"] is False
+
+
+@pytest.mark.asyncio
+async def test_corpus_wide_category_question_records_the_governed_match_count(monkeypatch, _stub_match_count):
+    _patch_searches(monkeypatch, structured_records=[_make_record()])
+    state = _make_state(selected_tools=["search_contracts"])
+
+    result = await retrieval_node(state)
+
+    assert result["clause_match_count"].documents == 42
+    assert result["clause_match_count"].clause_types == ("termination",)
+    assert _stub_match_count[0].allowed_departments == ["Physics"]
+    assert any("Counted 42 contract(s)" in d for d in result["audit_trace"][0].policy_decisions)
+
+
+@pytest.mark.asyncio
+async def test_named_contract_question_is_not_counted(monkeypatch, _stub_match_count):
+    _patch_searches(monkeypatch, structured_records=[_make_record()])
+    state = _make_state(selected_tools=["search_contracts"])
+    state["retrieval_constraints"] = state["retrieval_constraints"].model_copy(
+        update={"vendors": ["Newegg"]}
+    )
+
+    result = await retrieval_node(state)
+
+    assert result["clause_match_count"] is None
+    assert _stub_match_count == []
+
+
+@pytest.mark.asyncio
+async def test_failed_count_never_fails_retrieval(monkeypatch):
+    async def broken_count(request):
+        raise asyncpg.PostgresError("count unavailable")
+
+    monkeypatch.setattr(retrieval_node_module, "count_matching_documents", broken_count)
+    _patch_searches(monkeypatch, structured_records=[_make_record()])
+
+    result = await retrieval_node(_make_state(selected_tools=["search_contracts"]))
+
+    assert result["retrieval_failed"] is False
+    assert result["clause_match_count"] is None
+    assert [record.id for record in result["retrieved_clauses"]] == [1]

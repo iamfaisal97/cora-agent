@@ -269,3 +269,48 @@ async def test_db_pool_refuses_non_readonly_mode(monkeypatch):
     pool = DatabasePool()
     with pytest.raises(RuntimeError, match="DATABASE_READONLY=true"):
         await pool.connect()
+
+
+@pytest.mark.asyncio
+async def test_corpus_wide_category_search_returns_one_clause_per_contract(monkeypatch):
+    fake_pool = _FakePool([_make_row()])
+    monkeypatch.setattr("app.retrieval.structured.database_pool", fake_pool)
+
+    await structured_search(_request(clause_types=["Non-Compete"], limit=10))
+    await structured_search(_request(clause_types=["Non-Compete"], vendors=["Newegg"], limit=10))
+
+    corpus_query, _ = fake_pool._connection.queries[0]
+    named_query, _ = fake_pool._connection.queries[1]
+    assert "SELECT DISTINCT ON (document_id)" in corpus_query
+    assert "DISTINCT ON" not in named_query  # a named contract keeps all its clauses
+
+
+@pytest.mark.asyncio
+async def test_match_count_uses_the_same_governed_filters(monkeypatch):
+    from app.retrieval.structured import count_matching_documents
+
+    class _CountConnection:
+        def __init__(self):
+            self.queries = []
+
+        async def fetchval(self, query, *params):
+            self.queries.append((query, params))
+            return 119
+
+    connection = _CountConnection()
+
+    class _Pool:
+        @asynccontextmanager
+        async def connection(self):
+            yield connection
+
+    monkeypatch.setattr("app.retrieval.structured.database_pool", _Pool())
+    request = _request(clause_types=["Non-Compete"], allowed_departments=["Physics"], max_sensitivity="internal")
+
+    assert await count_matching_documents(request) == 119
+    query, params = connection.queries[0]
+    _assert_read_only(query)
+    where_clause, where_params = build_where_clause(request)
+    assert "count(DISTINCT document_id)" in query
+    assert where_clause in query
+    assert list(params) == where_params  # department and sensitivity scope included

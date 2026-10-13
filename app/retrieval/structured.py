@@ -129,6 +129,25 @@ _IDENTITY_FIRST_ORDER = (
 )
 
 
+def is_corpus_wide_category_request(request: GovernedRetrievalRequest) -> bool:
+    """A clause-category question across all contracts, not about named ones."""
+    return bool(request.clause_types) and not (
+        request.document_ids or request.vendors or request.filenames
+    )
+
+
+async def count_matching_documents(request: GovernedRetrievalRequest) -> int:
+    """Count distinct contracts matching the request under its governed scope."""
+    where_clause, parameters = build_where_clause(request)
+    query = f"""
+        SELECT count(DISTINCT document_id)
+        FROM contract_clauses
+        WHERE {where_clause}
+    """
+    async with database_pool.connection() as connection:
+        return int(await connection.fetchval(query, *parameters))
+
+
 async def structured_search(
     request: GovernedRetrievalRequest,
 ) -> list[ContractClauseRecord]:
@@ -141,8 +160,16 @@ async def structured_search(
         try:
             where_clause, parameters = build_where_clause(request)
             limit_index = len(parameters) + 1
+            # A category question across the corpus gets one clause from each
+            # of `limit` different contracts, so the answer can give that many
+            # examples instead of several excerpts of the first few contracts.
+            distinct = (
+                "DISTINCT ON (document_id) "
+                if is_corpus_wide_category_request(request)
+                else ""
+            )
             query = f"""
-                SELECT {_BASE_COLUMNS}
+                SELECT {distinct}{_BASE_COLUMNS}
                 FROM contract_clauses
                 WHERE {where_clause}
                 ORDER BY document_id, {_IDENTITY_FIRST_ORDER}, clause_type, id

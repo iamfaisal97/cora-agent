@@ -1364,3 +1364,110 @@ def test_citations_repeated_inside_fact_text_are_removed_only_when_listed():
     assert (row.subject, row.finding) == ("A", "60 days")
     with pytest.raises(ValidationError, match="must not embed citation tokens"):
         WriterFact(text="Notice is 60 days [doc_other_clause_9].", citation_ids=("[doc_x_clause_1]",))
+
+
+def test_direct_answer_and_match_count_lead_the_rendered_answer():
+    from app.graph.nodes.writer import _structured_claims
+    from app.graph.state import ClauseMatchCount
+
+    package = _package(_record(), _record(record_id=2, document_id="doc-2"))
+    first, second = (c.citation_id for c in package.citations)
+    structured = StructuredWriterLLMResponse(
+        response_type="summary",
+        direct_answer=WriterFact(
+            text="Both agreements require written notice before termination.",
+            citation_ids=(first, second),
+        ),
+        summary_facts=(
+            WriterFact(text="Agreement 1 requires 60 days written notice.", citation_ids=(first,)),
+            WriterFact(text="Agreement 2 requires 60 days written notice.", citation_ids=(second,)),
+        ),
+        evidence_sufficient=True,
+    )
+
+    count = ClauseMatchCount(clause_types=("Termination",), documents=7)
+
+    listed = _render_structured_writer_output(structured, package, count)
+    single = _render_structured_writer_output(structured, package)
+
+    # A list leads with the count line and no generated sentence.
+    lines = listed.draft_response.split("\n\n")
+    assert lines[0] == (
+        "**7 contracts** in the database contain a Termination clause; "
+        "2 of them are summarised below."
+    )
+    assert lines[1] == "## Summary"
+    assert len(_structured_claims(structured, package, count)) == 2
+    # Otherwise the cited direct answer leads, and is reviewed like any fact.
+    assert single.draft_response.startswith("Both agreements require written notice")
+    claims = _structured_claims(structured, package)
+    assert claims[0].text.startswith("Both agreements")
+    assert len(claims) == 3
+    for rendered in (listed, single):
+        assert _validate_writer_output(rendered, package) == rendered.citations_used
+
+
+def test_count_line_and_cited_lead_are_accepted_before_a_comparison_table():
+    from app.graph.state import ClauseMatchCount
+
+    package = _package()
+    citation_id = package.citations[0].citation_id
+    structured = StructuredWriterLLMResponse(
+        response_type="comparison",
+        direct_answer=WriterFact(text="Termination requires notice.", citation_ids=(citation_id,)),
+        comparison_rows=(
+            WriterComparisonRow(
+                subject="Agreement 1", finding="60 days written notice.", citation_ids=(citation_id,)
+            ),
+        ),
+        evidence_sufficient=True,
+    )
+
+    rendered = _render_structured_writer_output(
+        structured, package, ClauseMatchCount(clause_types=("Termination",), documents=1)
+    )
+
+    assert rendered.draft_response.startswith("**1 contract** in the database contains a Termination clause.")
+    assert "Termination requires notice." not in rendered.draft_response
+    single = _render_structured_writer_output(structured, package)
+    assert single.draft_response.startswith("Termination requires notice.")
+    assert _validate_writer_output(single, package) == (citation_id,)
+    assert _validate_writer_output(rendered, package) == (citation_id,)
+
+
+def test_uncited_text_before_a_comparison_table_is_rejected():
+    package = _package()
+    citation_id = package.citations[0].citation_id
+    output = _generated_response(
+        draft=(
+            "Here is everything you need to know.\n\n"
+            "| Item | Finding |\n| --- | --- |\n"
+            f"| Agreement 1 | 60 days written notice. {citation_id} |"
+        ),
+        citations=(citation_id,),
+        response_type="comparison",
+    )
+
+    with pytest.raises(WriterEvidenceError, match="cited direct answer"):
+        _validate_writer_output(output, package)
+
+
+def test_insufficient_evidence_cannot_carry_a_direct_answer():
+    with pytest.raises(ValidationError):
+        StructuredWriterLLMResponse(
+            response_type="insufficient_evidence",
+            direct_answer=WriterFact(text="Something.", citation_ids=("[doc_x_clause_1]",)),
+            evidence_sufficient=False,
+            insufficiency_reason="nothing relevant",
+        )
+
+
+def test_prompt_requires_substantive_facts_and_leaves_the_total_to_the_application():
+    messages = _build_writer_messages("Which contracts have a non-compete clause?", _package())
+
+    prompt = messages[0]["content"]
+    assert "Never write a fact that only says a contract contains" in prompt
+    assert "up to ten contracts (not five)" in prompt
+    assert "Never state how many contracts match in total" in prompt
+    assert "never only the name of the clause type" in prompt
+    assert 'Never generalise it to "each party"' in prompt

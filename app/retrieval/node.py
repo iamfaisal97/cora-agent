@@ -12,7 +12,7 @@ import asyncpg
 from openai import OpenAIError
 from pydantic import ValidationError
 
-from app.graph.state import AuditRecord, GraphState, RetrievalConstraints
+from app.graph.state import AuditRecord, ClauseMatchCount, GraphState, RetrievalConstraints
 from app.observability.models import RetrievalStrategy
 from app.observability.tracing import (
     annotate_current_observation,
@@ -24,7 +24,11 @@ from app.retrieval.models import ContractClauseRecord, GovernedRetrievalRequest
 from app.retrieval.passages import FULL_TEXT_TOOL, full_text_search
 from app.retrieval.registry import SUPPORTED_RETRIEVAL_TOOLS
 from app.retrieval.semantic import semantic_search
-from app.retrieval.structured import structured_search
+from app.retrieval.structured import (
+    count_matching_documents,
+    is_corpus_wide_category_request,
+    structured_search,
+)
 from app.observability.content_views import records_view
 from app.retrieval.telemetry import (
     retrieval_failure_metadata,
@@ -176,6 +180,7 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
     upload_records = []
     invoked_tools: list[str] = []
     vendor_relaxed = False
+    match_count: ClauseMatchCount | None = None
     full_text_reason: str | None = None
     passage_count = 0
 
@@ -271,6 +276,22 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
                 ).model_copy(update={"selected_tools": (tool_name,)})
                 observation.update(tool_result, content_output={"records": records_view(tool_records)})
                 records.extend(tool_records)
+        if (
+            search_contracts
+            and "search_contracts" in constraints.selected_tools
+            and is_corpus_wide_category_request(request)
+        ):
+            # "Which contracts have X?" can match far more contracts than an
+            # answer shows; count them under the same governed filters. The
+            # count is presentation only: if it fails, the answer omits it.
+            try:
+                match_count = ClauseMatchCount(
+                    clause_types=tuple(request.clause_types),
+                    documents=await count_matching_documents(request),
+                )
+            except Exception:
+                logger.warning("Clause match count unavailable", exc_info=True)
+                match_count = None
         if not records and request.document_ids and request.vendors and search_contracts:
             # A follow-up pinned to the previous answer's documents can also
             # name their parties; a name spelled differently from the stored
@@ -385,6 +406,7 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
         "retrieved_clauses": records,
         "retrieved_upload_chunks": upload_records,
         "retrieval_failed": False,
+        "clause_match_count": match_count,
         "audit_trace": [
             AuditRecord(
                 node_name="retrieval",
@@ -426,6 +448,14 @@ async def _retrieval_node_impl(state: GraphState) -> dict:
                     *(
                         [f"Applied vendor filter: {request.vendors}"]
                         if request.vendors
+                        else []
+                    ),
+                    *(
+                        [
+                            f"Counted {match_count.documents} contract(s) in scope "
+                            f"with clause type(s) {list(match_count.clause_types)}."
+                        ]
+                        if match_count is not None
                         else []
                     ),
                     *(

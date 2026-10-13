@@ -34,6 +34,7 @@ from app.core.llm import (
 from app.evidence.assembler import Citation, EvidencePackage, UploadedDocumentCitation
 from app.graph.state import (
     WriterClaim,
+    ClauseMatchCount,
     AuditRecord,
     CriticVerdict,
     GraphState,
@@ -104,6 +105,11 @@ _MARKDOWN_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
 _MARKDOWN_BULLET = re.compile(r"^\s*[-*+]\s+\S.*$")
 _MARKDOWN_TABLE_DIVIDER_CELL = re.compile(r"^:?-{3,}:?$")
 _REPORT_SECTIONS = ("summary", "findings")
+# The application-rendered count line that may precede a list answer.
+_MATCH_COUNT_LINE = re.compile(
+    r"\*\*\d+ contracts?\*\* in the database contains? an? .+ clause"
+    r"(?:; \d+ of them (?:is|are) summari[sz]ed below)?\."
+)
 
 
 class WriterEvidenceError(ValueError):
@@ -253,6 +259,8 @@ class StructuredWriterLLMResponse(BaseModel):
     unsupported_items: tuple[str, ...] = Field(default_factory=tuple, max_length=10)
     evidence_sufficient: bool
     insufficiency_reason: str | None = Field(default=None, max_length=1_000)
+    # One cited sentence that answers the question before the details.
+    direct_answer: WriterFact | None = None
 
     _blank_reason = field_validator("insufficiency_reason", mode="before")(
         _blank_reason_to_none
@@ -277,7 +285,7 @@ class StructuredWriterLLMResponse(BaseModel):
             # unsupported_items may list what could not be verified (prompt
             # rule 11); an insufficient answer is always replaced by the fixed
             # INSUFFICIENT_EVIDENCE_RESPONSE, so only factual claims are forbidden.
-            if any(collections):
+            if any(collections) or self.direct_answer is not None:
                 raise ValueError("insufficient evidence cannot contain generated facts")
             return self
 
@@ -320,11 +328,16 @@ Your only task is to transform the supplied approved evidence into a clear draft
 7. Return factual data only in the structured fields required by the schema. Do not generate Markdown, headings, tables, source lists, or HTML; application code renders the final draft.
 8. REQUIRED_RESPONSE_TYPE is authoritative whenever evidence is sufficient. Use exactly that response_type; use insufficient_evidence only when evidence_sufficient is false.
 9. Populate fields by response type: summary uses summary_facts; comparison uses comparison_rows; obligations uses obligation_facts; report uses both summary_facts and finding_facts. Leave unrelated collections empty.
-10. Keep the combined fact text under 350 words and use at most the five most relevant evidence items.
+10. Keep the combined fact text under 350 words and use at most the five most relevant evidence items. Exception: when USER_QUERY asks which or what contracts contain something (a list across contracts), write one fact for each different contract in APPROVED_EVIDENCE that has the requested clause, up to ten contracts (not five), keeping the combined text under 500 words.
 11. Put requested but unsupported items in unsupported_items without guessing an answer.
 12. For an explicitly attached user document, answer a specifically requested supported term (including salary, hours, probation, or notice) without exposing unrelated identity numbers, account numbers, addresses, or other unnecessary personal data.
 13. Every APPROVED_EVIDENCE item belongs to exactly one document, identified by the doc_<id> part of its citation ID (different documents may share a name). When the request asks about one named agreement or party, use only items from the document(s) whose evidence names that agreement or party, and ignore the rest. Never merge facts from different documents into the description of a single agreement; whenever facts come from more than one document, name the document in each fact.
 14. An item whose Clause Type is "Full Contract Text" is a verbatim passage of the full contract rather than a clause labelled by category. Use it like any other evidence, describing only what its text says; when a labelled clause and a passage support the same point, cite the labelled clause.
+15. Make every fact substantive: state what the clause actually provides, such as its duration, scope, territory, the parties bound, amounts, notice or cure periods, and conditions, quoting short decisive phrases where useful. Never write a fact that only says a contract contains or includes a type of clause.
+16. Whenever evidence_sufficient is true, set direct_answer: one sentence of at most 40 words that answers USER_QUERY directly (for example the key notice period, cap, jurisdiction, or obligation), with its own citation_ids, and do not repeat it as a separate fact. The only exception is a question asking which or what contracts contain something: there, set direct_answer to null because the application states the count instead.
+17. Never state how many contracts match in total; the application adds that count. Do not imply that the contracts you list are the only ones.
+18. In comparison rows, the finding must state the actual term (for example the governing jurisdiction, the amount, or the period), never only the name of the clause type.
+19. Attribute every right, obligation, or limit to the party the text names. Never generalise it to "each party", "both parties", or "the parties" unless the text itself says so.
 """
 
 _LENGTH_RECOVERY_INSTRUCTION = """
@@ -808,6 +821,7 @@ def _fact_citations(
 def _structured_claims(
     output: StructuredWriterLLMResponse,
     package: EvidencePackage,
+    match_count: ClauseMatchCount | None = None,
 ) -> tuple[WriterClaim, ...]:
     """The draft's facts with their final citations, for claim-level review.
 
@@ -817,9 +831,20 @@ def _structured_claims(
     if not output.evidence_sufficient:
         return ()
     allowed = {citation.citation_id for citation in package.citations}
+    # A list answer leads with the count line instead of a generated sentence.
+    lead = (
+        (output.direct_answer,)
+        if output.direct_answer is not None and match_count is None
+        else ()
+    )
     facts = [
         (fact.text, fact.citation_ids)
-        for fact in (*output.summary_facts, *output.obligation_facts, *output.finding_facts)
+        for fact in (
+            *lead,
+            *output.summary_facts,
+            *output.obligation_facts,
+            *output.finding_facts,
+        )
     ] + [
         (f"{row.subject}: {row.finding}", row.citation_ids)
         for row in output.comparison_rows
@@ -830,9 +855,28 @@ def _structured_claims(
     )
 
 
+def _article(word: str) -> str:
+    return "an" if word[:1].casefold() in "aeiou" else "a"
+
+
+def _match_count_line(match_count: ClauseMatchCount, shown_documents: int) -> str:
+    """Deterministic, uncited count line computed by Retrieval, never by a model."""
+    total = match_count.documents
+    label = " or ".join(match_count.clause_types)
+    line = (
+        f"**{total} contract{'s' if total != 1 else ''}** in the database "
+        f"contain{'s' if total == 1 else ''} {_article(label)} {label} clause"
+    )
+    if 0 < shown_documents < total:
+        verb = "is" if shown_documents == 1 else "are"
+        line += f"; {shown_documents} of them {verb} summarised below"
+    return line + "."
+
+
 def _render_structured_writer_output(
     output: StructuredWriterLLMResponse,
     package: EvidencePackage,
+    match_count: ClauseMatchCount | None = None,
 ) -> WriterLLMResponse:
     """Render validated fact objects into deterministic Markdown."""
     if not output.evidence_sufficient:
@@ -889,6 +933,20 @@ def _render_structured_writer_output(
         raise WriterEvidenceError("unsupported structured Writer response type")
 
     body += _unsupported_section(output.unsupported_items)
+
+    lead: list[str] = []
+    if match_count is not None and match_count.documents > 0:
+        documents_by_citation = {c.citation_id: c.document_id for c in package.citations}
+        shown = len({documents_by_citation[c] for c in citations if c in documents_by_citation})
+        lead.append(_match_count_line(match_count, shown))
+    if output.direct_answer is not None and match_count is None:
+        answer_citations = _fact_citations(
+            output.direct_answer.text, output.direct_answer.citation_ids, allowed, package
+        )
+        lead.append(_render_fact(output.direct_answer, answer_citations))
+        citations[:0] = answer_citations
+    if lead:
+        body = "\n\n".join(lead) + "\n\n" + body
     return WriterLLMResponse(
         draft_response=body,
         response_type=output.response_type,
@@ -900,9 +958,13 @@ def _render_structured_writer_output(
 def _materialize_writer_output(
     output: WriterGenerationResult,
     package: EvidencePackage,
+    match_count: ClauseMatchCount | None = None,
 ) -> tuple[WriterLLMResponse, str | None]:
     if isinstance(output, StructuredWriterLLMResponse):
-        return _render_structured_writer_output(output, package), _STRUCTURED_RENDER_CONTRACT
+        return (
+            _render_structured_writer_output(output, package, match_count),
+            _STRUCTURED_RENDER_CONTRACT,
+        )
     if isinstance(output, WriterLLMResponse):
         return output, None
     raise WriterEvidenceError("Writer returned an unsupported response contract")
@@ -1222,17 +1284,40 @@ def _validate_summary_format(draft: str, allowed: set[str]) -> None:
         raise WriterEvidenceError("summary responses require a non-empty ## Summary")
 
 
+def _strip_lead(draft: str, allowed: set[str]) -> str:
+    """Remove the lead block (count line, cited direct answer) before the body.
+
+    Everything before the first heading or table line must be either the
+    application's count line or a line carrying an approved citation.
+    """
+    lines = draft.splitlines()
+    for index, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _MARKDOWN_HEADING.fullmatch(line) or _table_cells(line) is not None:
+            return "\n".join(lines[index:])
+        if _MATCH_COUNT_LINE.fullmatch(line) or _has_allowed_citation(line, allowed):
+            continue
+        raise WriterEvidenceError(
+            "text before the first section must be a cited direct answer"
+        )
+    return draft
+
+
 def _validate_response_format(
     output: WriterLLMResponse,
     allowed: set[str],
 ) -> None:
     """Reject a response_type label whose deterministic format contract is false."""
+    # Summaries have no body contract (legacy prose may lack headings); the
+    # other shapes validate their body after the optional lead block.
     if output.response_type == "comparison":
-        _validate_comparison_format(output.draft_response, allowed)
+        _validate_comparison_format(_strip_lead(output.draft_response, allowed), allowed)
     elif output.response_type == "obligations":
-        _validate_obligations_format(output.draft_response, allowed)
+        _validate_obligations_format(_strip_lead(output.draft_response, allowed), allowed)
     elif output.response_type == "report":
-        _validate_report_format(output.draft_response, allowed)
+        _validate_report_format(_strip_lead(output.draft_response, allowed), allowed)
 
 
 def _document_ids(package: EvidencePackage) -> list[str]:
@@ -1339,6 +1424,12 @@ async def _writer_node_impl(state: GraphState) -> dict:
         )
 
     accessed_documents = _document_ids(package)
+    raw_count = state.get("clause_match_count")
+    match_count = (
+        raw_count
+        if raw_count is None or isinstance(raw_count, ClauseMatchCount)
+        else ClauseMatchCount.model_validate(raw_count)
+    )
     critic_feedback = state.get("critic_verdict")
     revision_feedback = (
         critic_feedback
@@ -1369,6 +1460,7 @@ async def _writer_node_impl(state: GraphState) -> dict:
             output, render_contract_version = _materialize_writer_output(
                 generated_output,
                 package,
+                match_count,
             )
         except WriterEvidenceError:
             # A structured fact citing an ID outside the package (e.g. a bare
@@ -1400,6 +1492,7 @@ async def _writer_node_impl(state: GraphState) -> dict:
             output, render_contract_version = _materialize_writer_output(
                 generated_output,
                 package,
+                match_count,
             )
         output = _normalize_writer_citations(output, package)
         with observed_operation(
@@ -1434,6 +1527,7 @@ async def _writer_node_impl(state: GraphState) -> dict:
                     output, render_contract_version = _materialize_writer_output(
                         recovered_output,
                         package,
+                        match_count,
                     )
                     output = _normalize_writer_citations(output, package)
                     citations_used = _validate_writer_output(output, package)
@@ -1489,7 +1583,7 @@ async def _writer_node_impl(state: GraphState) -> dict:
             failure_reason=None,
             render_contract_version=render_contract_version,
             claims=(
-                _structured_claims(generated_output, package)
+                _structured_claims(generated_output, package, match_count)
                 if isinstance(generated_output, StructuredWriterLLMResponse)
                 else ()
             ),

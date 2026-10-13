@@ -291,6 +291,20 @@ class AuditRecord(BaseModel):
 # 2. Mem0 Session Memory (Non-Authoritative)
 # ==========================================
 
+class ClauseMatchCount(BaseModel):
+    """How many contracts in governed scope hold the requested clause categories.
+
+    Computed by Retrieval with the same governed filters as the search itself,
+    so a list answer can say how many contracts match instead of implying its
+    examples are the complete set. Only counts, never content.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    clause_types: tuple[str, ...] = Field(min_length=1)
+    documents: int = Field(ge=0)
+
+
 class SessionMemory(BaseModel):
     """
     WARNING: NON-AUTHORITATIVE STORAGE.
@@ -336,6 +350,9 @@ class GraphState(TypedDict):
     # opposed to finding nothing; the Writer then reports a temporary fault
     # instead of telling the user no matching contract exists.
     retrieval_failed: bool
+    # Set for corpus-wide clause-category questions ("which contracts have a
+    # non-compete clause?"); None otherwise. Rebuilt on every retrieval.
+    clause_match_count: Optional[ClauseMatchCount]
     # Overwrite (no operator.add) — enforces strict per-query grounding.
     # Do NOT annotate with operator.add: evidence must be rebuilt fresh each query,
     # never accumulated across turns.
