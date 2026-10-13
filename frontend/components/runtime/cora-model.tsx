@@ -9,6 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { sessionStore } from "@/lib/chat-session";
 
 export type CoraModelOption = {
   id: string;
@@ -57,7 +58,7 @@ export function CoraModelProvider({ children }: { children: ReactNode }) {
         const options = list.filter(isOption);
         if (options.length === 0) return;
         setModels(options);
-        const remembered = globalThis.localStorage?.getItem(STORAGE_KEY);
+        const remembered = sessionStore.getItem(STORAGE_KEY);
         const fallback = options.find((m) => m.default) ?? options[0]!;
         setSelected(options.some((m) => m.id === remembered) ? remembered! : fallback.id);
       })
@@ -71,11 +72,7 @@ export function CoraModelProvider({ children }: { children: ReactNode }) {
     (id: string) => {
       if (!models.some((m) => m.id === id)) return;
       setSelected(id);
-      try {
-        globalThis.localStorage?.setItem(STORAGE_KEY, id);
-      } catch {
-        /* per-browser convenience only */
-      }
+      sessionStore.setItem(STORAGE_KEY, id); // remembered for this session only
     },
     [models],
   );

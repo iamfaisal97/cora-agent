@@ -46,7 +46,7 @@ CORA is the M1 work package of a master's thesis at the University of Oulu (supe
 - **Fail-closed**: anything unsupported, unverifiable or blocked by policy gets a fixed, safe response, never a guess.
 
 **Interface**
-- Built with [assistant-ui](https://www.assistant-ui.com/): streaming status, the verified answer revealed word by word, provider logos in the model picker, conversation history kept in the browser.
+- Built with [assistant-ui](https://www.assistant-ui.com/): streaming status, the verified answer revealed word by word, provider logos in the model picker, conversations kept only for the current visit: they are cleared after 5 minutes of inactivity or when the tab closes, and nothing is stored between visits.
 - Guest mode for public demos, or invite-only accounts with secure sessions, or institutional OIDC sign-in.
 
 ---

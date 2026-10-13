@@ -25,6 +25,7 @@ import { formatCoraMessage, sourceList } from "@/lib/cora-message-format";
 import type { CoraTrail } from "@/components/assistant-ui/cora-chain-of-thought";
 import { asVerification, type CoraVerification } from "@/components/assistant-ui/critic-verification";
 import { useCoraModel, type CoraModelOption } from "@/components/runtime/cora-model";
+import { sessionStore, touchActivity } from "@/lib/chat-session";
 
 type CoraOutcome =
   | "completed"
@@ -121,15 +122,16 @@ const assertDocumentUpload = (value: unknown): DocumentUploadResponse => {
   return candidate as DocumentUploadResponse;
 };
 
+// Conversations are session-scoped: see lib/chat-session.ts.
 const storage: AsyncStorageLike = {
   async getItem(key) {
-    return globalThis.localStorage?.getItem(key) ?? null;
+    return sessionStore.getItem(key);
   },
   async setItem(key, value) {
-    globalThis.localStorage?.setItem(key, value);
+    sessionStore.setItem(key, value);
   },
   async removeItem(key) {
-    globalThis.localStorage?.removeItem(key);
+    sessionStore.removeItem(key);
   },
 };
 
@@ -137,7 +139,7 @@ const historyKey = (ownerId: string, threadId: string) =>
   `cora-ui:${ownerId}:langgraph:${threadId}`;
 
 const readHistory = (ownerId: string, threadId: string): LangChainMessage[] => {
-  const raw = globalThis.localStorage?.getItem(historyKey(ownerId, threadId));
+  const raw = sessionStore.getItem(historyKey(ownerId, threadId));
   if (!raw) return [];
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -152,10 +154,7 @@ const writeHistory = (
   threadId: string,
   messages: LangChainMessage[],
 ) => {
-  globalThis.localStorage?.setItem(
-    historyKey(ownerId, threadId),
-    JSON.stringify(messages),
-  );
+  sessionStore.setItem(historyKey(ownerId, threadId), JSON.stringify(messages));
 };
 
 const documentContextKey = (ownerId: string, threadId: string) =>
@@ -166,7 +165,7 @@ const readDocumentContext = (
   threadId: string,
 ): ThreadDocumentContext | null => {
   const key = documentContextKey(ownerId, threadId);
-  const raw = globalThis.localStorage?.getItem(key);
+  const raw = sessionStore.getItem(key);
   if (!raw) return null;
   try {
     const candidate = JSON.parse(raw) as Partial<ThreadDocumentContext>;
@@ -176,12 +175,12 @@ const readDocumentContext = (
       !Number.isFinite(Date.parse(candidate.expiresAt)) ||
       Date.parse(candidate.expiresAt) <= Date.now()
     ) {
-      globalThis.localStorage?.removeItem(key);
+      sessionStore.removeItem(key);
       return null;
     }
     return candidate as ThreadDocumentContext;
   } catch {
-    globalThis.localStorage?.removeItem(key);
+    sessionStore.removeItem(key);
     return null;
   }
 };
@@ -191,10 +190,7 @@ const writeDocumentContext = (
   threadId: string,
   context: ThreadDocumentContext,
 ) => {
-  globalThis.localStorage?.setItem(
-    documentContextKey(ownerId, threadId),
-    JSON.stringify(context),
-  );
+  sessionStore.setItem(documentContextKey(ownerId, threadId), JSON.stringify(context));
 };
 
 const mergeMessages = (
@@ -425,6 +421,7 @@ export function CoraRuntimeProvider({ children }: { children: ReactNode }) {
           : "");
       if (!effectiveQuery) throw new Error("A non-empty question is required.");
 
+      touchActivity();
       const { remoteId, externalId } = await config.initialize();
       const threadId = externalId ?? remoteId;
       setStages([]);
@@ -495,6 +492,7 @@ export function CoraRuntimeProvider({ children }: { children: ReactNode }) {
         };
         let response: CoraApiResponse | null = null;
         for await (const item of parseSse(apiResponse)) {
+          touchActivity(); // a running answer is not idle time
           if (item.event === "status") {
             const status = item.data as Partial<CoraStreamStatus>;
             if (
@@ -519,9 +517,7 @@ export function CoraRuntimeProvider({ children }: { children: ReactNode }) {
           } else if (item.event === "error") {
             const error = item.data as { code?: unknown };
             if (error.code === "document_unavailable") {
-              globalThis.localStorage?.removeItem(
-                documentContextKey(user.user_id, threadId),
-              );
+              sessionStore.removeItem(documentContextKey(user.user_id, threadId));
               throw new Error(
                 "The uploaded document has expired or is unavailable. Please upload it again.",
               );
