@@ -29,6 +29,7 @@ from app.core.llm import (
     model_extra_body,
     model_json_object_mode,
     parse_completion,
+    reasoning_options,
     resolved_model_id,
 )
 from app.evidence.assembler import Citation, EvidencePackage, UploadedDocumentCitation
@@ -593,6 +594,7 @@ async def _generate_length_recovery_writer_response(
         temperature=0.0,
         max_tokens=recovery_limit,
         timeout=llm_timeout(),
+        **reasoning_options(settings.WRITER_REASONING_EFFORT, target.model),
         name="recover-grounded-response",
         metadata={"cora_component": "writer", "output_mode": "length_recovery"},
     )
@@ -621,6 +623,7 @@ async def _generate_upload_evidence_recovery_response(
         temperature=0.0,
         max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
         timeout=llm_timeout(),
+        **reasoning_options(settings.WRITER_REASONING_EFFORT, target.model),
         name="recover-uploaded-evidence-response",
         metadata={"cora_component": "writer", "output_mode": "upload_recovery"},
     )
@@ -646,6 +649,7 @@ async def _generate_structured_writer_response(
         temperature=0.0,
         max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
         timeout=llm_timeout(),
+        **reasoning_options(settings.WRITER_REASONING_EFFORT, target.model),
         name="generate-grounded-response",
         metadata={"cora_component": "writer", "output_mode": "json_schema"},
     )
@@ -679,6 +683,7 @@ async def _generate_json_writer_response(
         temperature=0.0,
         max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
         timeout=llm_timeout(),
+        **reasoning_options(settings.WRITER_REASONING_EFFORT, target.model),
         name="generate-grounded-response",
         metadata={"cora_component": "writer", "output_mode": "json_object"},
     )
@@ -1112,6 +1117,7 @@ async def _recover_writer_format(
             temperature=0.0,
             max_tokens=settings.WRITER_MAX_OUTPUT_TOKENS,
             timeout=llm_timeout(),
+            **reasoning_options(settings.WRITER_REASONING_EFFORT, target.model),
             name="recover-writer-format",
             metadata={"cora_component": "writer", "output_mode": "format_recovery"},
         )

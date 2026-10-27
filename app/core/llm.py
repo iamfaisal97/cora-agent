@@ -71,6 +71,13 @@ def _client_for(model_id: str) -> AsyncOpenAI:
     )
 
 
+def reasoning_options(effort: str, model: str) -> dict[str, Any]:
+    """``reasoning_effort`` for the default model only; others may reject it."""
+    if effort == "default" or model != settings.LLM_MODEL:
+        return {}
+    return {"reasoning_effort": effort}
+
+
 def get_llm_client(model_id: str | None = None) -> AsyncOpenAI:
     """The cached asynchronous client for a model (the default when None)."""
     return _client_for(resolved_model_id(model_id))

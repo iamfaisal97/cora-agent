@@ -111,6 +111,11 @@ class Settings(BaseSettings):
     # Reasoning models spend most of this budget before emitting the small
     # verdict; 1,600 intermittently ran out (LengthFinishReasonError).
     CRITIC_MAX_OUTPUT_TOKENS: int = Field(default=4_000, ge=1, le=10_000)
+    # Reasoning effort for the default (reasoning) model in the Writer and the
+    # Critic; "default" sends nothing and keeps the gateway's own setting.
+    # Other catalogue models never receive the parameter.
+    WRITER_REASONING_EFFORT: Literal["default", "low", "medium", "high"] = "default"
+    CRITIC_REASONING_EFFORT: Literal["default", "low", "medium", "high"] = "default"
     CRITIC_MAX_REVISIONS: int = Field(default=2, ge=0, le=10)
     # Claim-by-claim verification of structured Writer output (the
     # architecture's "validate every output"); False keeps only the

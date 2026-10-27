@@ -201,3 +201,39 @@ async def test_values_wrapped_in_a_copied_schema_envelope_are_still_validated():
     wrong_inside = _FakeCompletions('{"properties": {"intent": "nonsense"}}')
     with pytest.raises(ValidationError):
         await llm.parse_completion(_json_target(wrong_inside), messages=[{"role": "system", "content": "s"}], response_format=QueryAnalysis)
+
+
+def test_reasoning_effort_is_sent_only_to_the_default_model(monkeypatch):
+    from app.core.config import settings
+    from app.core.llm import reasoning_options
+
+    monkeypatch.setattr(settings, "LLM_MODEL", "default-model")
+    assert reasoning_options("default", "default-model") == {}
+    assert reasoning_options("low", "default-model") == {"reasoning_effort": "low"}
+    assert reasoning_options("low", "Qwen3.8-27B") == {}  # catalogue models never get it
+
+
+@pytest.mark.asyncio
+async def test_claim_verifier_passes_the_critic_reasoning_effort(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.config import settings
+    from app.graph.nodes import critic_claims
+
+    captured = {}
+
+    class _Completions:
+        async def parse(self, **kwargs):
+            captured.update(kwargs)
+            review = critic_claims.ClaimReview.model_validate({"claims": []})
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=review))])
+
+    client = SimpleNamespace(beta=SimpleNamespace(chat=SimpleNamespace(completions=_Completions())))
+    monkeypatch.setattr(settings, "CRITIC_REASONING_EFFORT", "low")
+    await critic_claims._call_verifier(client, "{}", strict_json=False)
+    assert captured["reasoning_effort"] == "low"
+
+    captured.clear()
+    monkeypatch.setattr(settings, "CRITIC_REASONING_EFFORT", "default")
+    await critic_claims._call_verifier(client, "{}", strict_json=False)
+    assert "reasoning_effort" not in captured

@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
 from app.core.gateway import is_unsupported_response_format, retry_gateway_call
-from app.core.llm import get_llm_client, llm_timeout
+from app.core.llm import get_llm_client, llm_timeout, reasoning_options
 from app.evidence.assembler import Citation, EvidencePackage
 from app.graph.state import ClaimVerdict, CriticAssessment, GraphState, WriterClaim
 
@@ -193,6 +193,7 @@ async def _call_verifier(
         ),
         timeout=llm_timeout(),
         name="verify-claims",
+        **reasoning_options(settings.CRITIC_REASONING_EFFORT, settings.LLM_MODEL),
     )
     if strict_json:
         messages[0] = {

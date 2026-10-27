@@ -14,7 +14,7 @@ from app.core.config import settings
 from app.core.evidence_policy import minimum_evidence_for_context, minimum_evidence_for_risk
 from app.core.gateway import is_unsupported_response_format, retry_gateway_call
 from app.core.integrity import artifact_digest, review_mac
-from app.core.llm import get_llm_client, llm_timeout
+from app.core.llm import get_llm_client, llm_timeout, reasoning_options
 from app.evidence.assembler import Citation, EvidencePackage
 from app.graph.nodes.writer import (
     BLOCKED_RESPONSE,
@@ -351,6 +351,7 @@ async def _generate_structured_critic_verdict(
         temperature=0.0,
         max_tokens=settings.CRITIC_MAX_OUTPUT_TOKENS,
         timeout=llm_timeout(),
+        **reasoning_options(settings.CRITIC_REASONING_EFFORT, settings.LLM_MODEL),
         name="verify-grounded-response",
         metadata={"cora_component": "critic", "output_mode": "json_schema"},
     )
@@ -381,6 +382,7 @@ async def _generate_json_critic_verdict(
         temperature=0.0,
         max_tokens=settings.CRITIC_MAX_OUTPUT_TOKENS,
         timeout=llm_timeout(),
+        **reasoning_options(settings.CRITIC_REASONING_EFFORT, settings.LLM_MODEL),
         name="verify-grounded-response",
         metadata={"cora_component": "critic", "output_mode": "json_object"},
     )
