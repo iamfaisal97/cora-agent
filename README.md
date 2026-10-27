@@ -244,7 +244,7 @@ All settings live in `.env` and are validated at startup; unknown keys are rejec
 | `SESSION_AUTH_ENABLED`, `OIDC_ENABLED` | Invite-only accounts, or institutional OIDC tokens. |
 | `AUDIT_PERSISTENCE_REQUIRED` | When `true`, an answer that cannot be durably audited is not returned. |
 | `CRITIC_MAX_REVISIONS`, `CRITIC_ESCALATE_TO_HUMAN_REVIEW` | Correction-loop limit and escalation behaviour. |
-| `LANGFUSE_TRACING_ENABLED`, `LANGFUSE_CONTENT_CAPTURE` | Tracing on/off and how much content traces may contain (`redacted` by default). |
+| `LANGFUSE_TRACING_ENABLED`, `LANGFUSE_CONTENT_CAPTURE` | Tracing on/off and how much content traces contain: `full` (questions, evidence, answers; used by the demo deployment) or `redacted` (content-free; required in production mode). |
 | `APP_UPLOAD_MAX_BYTES` | PDF size limit (4 MiB by default, to fit Vercel's request limit). |
 
 The frontend needs one setting: `CORA_API_URL`, the backend's base URL.
@@ -329,7 +329,7 @@ Browser ──HTTPS──▶ Vercel (Next.js frontend + /api/cora/* proxy)
 
 CORA keeps two complementary records:
 
-- **Langfuse traces** (operational): one trace per question, with spans for each node, model call and retrieval, plus quality scores (grounding, citation validity, policy compliance). Content is redacted by default (`LANGFUSE_CONTENT_CAPTURE=redacted`). Traces are for operators and are never shown in the chat.
+- **Langfuse traces** (operational): one trace per question, with spans for each node, model call and retrieval, plus quality scores (grounding, citation validity, policy compliance). The demo deployment records full content (`LANGFUSE_CONTENT_CAPTURE=full`) so each step can be inspected; `redacted` keeps traces content-free and is enforced in production mode. Traces are for operators and are never shown in the chat.
 - **Audit ledger** (authoritative): an append-only PostgreSQL ledger. Each event is HMAC-chained to the previous one; sensitive artefacts (evidence, drafts, verdicts) are encrypted with AES-256-GCM; signed chain-head anchors are written outside the database, so modified, missing, reordered or deleted events are detectable. Human-review requests and decisions are recorded in the same ledger.
 
 ---

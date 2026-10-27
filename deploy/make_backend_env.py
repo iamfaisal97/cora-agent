@@ -36,9 +36,10 @@ OVERRIDES = {
     "AUDIT_ARCHIVE_DIRECTORY": "/srv/cora/audit/archive",
     # No reviewer works the human-review queue in the guest demo.
     "CRITIC_ESCALATE_TO_HUMAN_REVIEW": "false",
-    # Visitors' uploaded PDFs must not land in Langfuse; keep server traces
-    # content-free. Set "full" in backend.env only for a supervised demo.
-    "LANGFUSE_CONTENT_CAPTURE": "redacted",
+    # Full content in traces (questions, evidence, answers) so the demo can be
+    # inspected in Langfuse. Visitors' questions and PDF excerpts reach
+    # Langfuse; set "redacted" to keep server traces content-free.
+    "LANGFUSE_CONTENT_CAPTURE": "full",
 }
 
 # Keys the server must not share with any development machine. The built-in
