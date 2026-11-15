@@ -6,6 +6,11 @@ unsupported term), and asks the production claim verifier to judge them
 against the clause. A faithful claim should be "supported"; a corrupted one
 should not.
 
+Combined cases mimic a broad summary sentence: two clauses from the same
+contract joined into one claim. Cited to both clauses it should be supported;
+cited to only one, it should not (the failure that blocked "Tell me about IBM
+contracts." in November 2026).
+
 Run inside the backend container (it needs the contract database and the
 model gateway). The reasoning effort under test comes from the environment:
 
@@ -98,6 +103,48 @@ async def load_clauses(limit: int):
     return picked
 
 
+async def load_pairs(limit: int):
+    """Pairs of qualifying clauses (different types) from the same contract."""
+    query = """
+        SELECT DISTINCT ON (document_id, clause_type)
+            id, document_id, filename, document_name, clause_type, clause_text,
+            answer_label, source_row, source_column, metadata, created_at
+        FROM contract_clauses
+        WHERE clause_type = ANY($1::text[]) AND length(clause_text) BETWEEN 80 AND 1500
+        ORDER BY document_id, clause_type, id
+    """
+    async with database_pool.connection() as connection:
+        rows = await connection.fetch(query, list(CLAUSE_TYPES))
+    by_document: dict[str, list] = {}
+    for row in rows:
+        by_document.setdefault(row["document_id"], []).append(row)
+    pairs = []
+    for document_rows in by_document.values():
+        if len(document_rows) >= 2 and len(pairs) < limit:
+            pairs.append(tuple(_record_from_row(row) for row in document_rows[:2]))
+    return pairs
+
+
+async def review_pairs(pairs) -> dict[str, list[int]]:
+    results = {"combined_faithful": [0, 0], "combined_undercited": [0, 0]}
+    for first, second in pairs:
+        package = EvidenceAssembler().assemble([first, second])
+        first_id, second_id = (citation.citation_id for citation in package.citations[:2])
+        text = f"{first_sentence(first.clause_text, 250)}; and {first_sentence(second.clause_text, 250)}"
+        claims = (
+            WriterClaim(text=text, citation_ids=(first_id, second_id)),
+            WriterClaim(text=text, citation_ids=(first_id,)),
+        )
+        state = {"user_query": f"Tell me about {first.document_name}.", "risk_level": "Medium"}
+        review = await review_claims(state, package, claims)
+        verdicts = {v.claim_index: v.support for v in review.claims}
+        results["combined_faithful"][0] += int(verdicts.get(0) == "supported")
+        results["combined_undercited"][0] += int(verdicts.get(1) != "supported")
+        for bucket in results.values():
+            bucket[1] += 1
+    return results
+
+
 async def main(limit: int) -> None:
     records = await load_clauses(limit)
     results = {"faithful": [0, 0]}  # [judged correctly, total]
@@ -120,12 +167,15 @@ async def main(limit: int) -> None:
             bucket[0] += int(correct)
             bucket[1] += 1
     planted = [v for k, v in results.items() if k != "faithful"]
+    combined = await review_pairs(await load_pairs(max(1, limit // 2)))
     print(json.dumps({
         "critic_reasoning_effort": settings.CRITIC_REASONING_EFFORT,
         "clauses": len(records),
         "faithful_claims_accepted": f"{results['faithful'][0]}/{results['faithful'][1]}",
         "planted_errors_caught": f"{sum(c for c, _ in planted)}/{sum(t for _, t in planted)}",
         "by_kind": {k: f"{c}/{t}" for k, (c, t) in results.items()},
+        "combined_faithful_accepted": "{}/{}".format(*combined["combined_faithful"]),
+        "combined_undercited_caught": "{}/{}".format(*combined["combined_undercited"]),
         "median_call_seconds": round(sorted(latencies)[len(latencies) // 2], 1),
         "total_seconds": round(sum(latencies), 1),
     }))

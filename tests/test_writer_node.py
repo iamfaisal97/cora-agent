@@ -1471,3 +1471,71 @@ def test_prompt_requires_substantive_facts_and_leaves_the_total_to_the_applicati
     assert "Never state how many contracts match in total" in prompt
     assert "never only the name of the clause type" in prompt
     assert 'Never generalise it to "each party"' in prompt
+
+
+def _revision_flagging(claim_index: int, support: str = "partially_supported"):
+    from app.graph.state import ClaimVerdict, CriticVerdict
+
+    return CriticVerdict(
+        decision="revise",
+        issues=(f"Claim {claim_index + 1} {support}",),
+        revision_instructions=("Cite only what the excerpts say.",),
+        policy_ok=True,
+        leakage_ok=True,
+        citations_ok=True,
+        claim_verdicts=(ClaimVerdict(claim_index=claim_index, support=support),),
+    )
+
+
+def _overview_with_direct_answer(package):
+    first, second = (c.citation_id for c in package.citations)
+    return StructuredWriterLLMResponse(
+        response_type="summary",
+        direct_answer=WriterFact(
+            text="Both agreements are governed by New York law and cap liability.",
+            citation_ids=(first,),
+        ),
+        summary_facts=(
+            WriterFact(text="Agreement 1 requires 60 days written notice.", citation_ids=(first,)),
+            WriterFact(text="Agreement 2 requires 60 days written notice.", citation_ids=(second,)),
+        ),
+        evidence_sufficient=True,
+    )
+
+
+def test_revision_drops_a_direct_answer_the_critic_flagged():
+    from app.graph.nodes.writer import _drop_flagged_direct_answer, _structured_claims
+
+    package = _package(_record(), _record(record_id=2, document_id="doc-2"))
+    draft = _overview_with_direct_answer(package)
+
+    revised = _drop_flagged_direct_answer(draft, _revision_flagging(0), None)
+
+    assert revised.direct_answer is None
+    assert revised.summary_facts == draft.summary_facts
+    claims = _structured_claims(revised, package)
+    assert [c.text for c in claims] == [f.text for f in draft.summary_facts]
+    rendered = _render_structured_writer_output(revised, package)
+    assert _validate_writer_output(rendered, package) == rendered.citations_used
+
+
+def test_revision_keeps_the_direct_answer_when_only_other_claims_were_flagged():
+    from app.graph.nodes.writer import _drop_flagged_direct_answer
+    from app.graph.state import ClauseMatchCount
+
+    package = _package(_record(), _record(record_id=2, document_id="doc-2"))
+    draft = _overview_with_direct_answer(package)
+
+    assert _drop_flagged_direct_answer(draft, _revision_flagging(1, "unsupported"), None) is draft
+    assert _drop_flagged_direct_answer(draft, _revision_flagging(0, "supported"), None) is draft
+    assert _drop_flagged_direct_answer(draft, None, None) is draft
+    # With a count line, claim 0 is a fact, not the (unrendered) direct answer.
+    count = ClauseMatchCount(clause_types=("Termination",), documents=7)
+    assert _drop_flagged_direct_answer(draft, _revision_flagging(0), count) is draft
+
+
+def test_prompt_limits_the_direct_answer_to_its_own_citations():
+    prompt = _build_writer_messages("Tell me about IBM contracts.", _package())[0]["content"]
+
+    assert "never combine facts from excerpts it does not cite" in prompt
+    assert "only names the agreements found and their parties" in prompt

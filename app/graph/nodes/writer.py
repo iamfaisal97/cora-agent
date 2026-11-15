@@ -335,7 +335,7 @@ Your only task is to transform the supplied approved evidence into a clear draft
 13. Every APPROVED_EVIDENCE item belongs to exactly one document, identified by the doc_<id> part of its citation ID (different documents may share a name). When the request asks about one named agreement or party, use only items from the document(s) whose evidence names that agreement or party, and ignore the rest. Never merge facts from different documents into the description of a single agreement; whenever facts come from more than one document, name the document in each fact.
 14. An item whose Clause Type is "Full Contract Text" is a verbatim passage of the full contract rather than a clause labelled by category. Use it like any other evidence, describing only what its text says; when a labelled clause and a passage support the same point, cite the labelled clause.
 15. Make every fact substantive: state what the clause actually provides, such as its duration, scope, territory, the parties bound, amounts, notice or cure periods, and conditions, quoting short decisive phrases where useful. Never write a fact that only says a contract contains or includes a type of clause.
-16. Whenever evidence_sufficient is true, set direct_answer: one sentence of at most 40 words that answers USER_QUERY directly (for example the key notice period, cap, jurisdiction, or obligation), with its own citation_ids, and do not repeat it as a separate fact. The only exception is a question asking which or what contracts contain something: there, set direct_answer to null because the application states the count instead.
+16. Whenever evidence_sufficient is true, set direct_answer: one sentence of at most 40 words that answers USER_QUERY directly (for example the key notice period, cap, jurisdiction, or obligation), with its own citation_ids, and do not repeat it as a separate fact. The direct answer may state only what the excerpts it cites say; never combine facts from excerpts it does not cite. For a broad question about a vendor or contract ("tell me about", "summarise", "overview"), the direct answer only names the agreements found and their parties; leave dates, amounts, and terms to the cited facts. The only exception is a question asking which or what contracts contain something: there, set direct_answer to null because the application states the count instead.
 17. Never state how many contracts match in total; the application adds that count. Do not imply that the contracts you list are the only ones.
 18. In comparison rows, the finding must state the actual term (for example the governing jurisdiction, the amount, or the period), never only the name of the clause type.
 19. Attribute every right, obligation, or limit to the party the text names. Never generalise it to "each party", "both parties", or "the parties" unless the text itself says so.
@@ -960,6 +960,42 @@ def _render_structured_writer_output(
     )
 
 
+
+_PROBLEM_SUPPORT = frozenset({"contradicted", "unsupported", "partially_supported", "unverifiable"})
+
+
+def _drop_flagged_direct_answer(
+    output: WriterGenerationResult,
+    feedback: CriticVerdict | None,
+    match_count: ClauseMatchCount | None,
+) -> WriterGenerationResult:
+    """Omit the direct answer when the Critic flagged it in the previous draft.
+
+    The direct answer is claim 0 whenever it is rendered (no count line). A
+    flagged summary sentence that the model keeps rewriting with the same
+    flaw would otherwise exhaust the corrections and block an answer whose
+    other facts were verified; the direct answer is optional, so dropping it
+    keeps only claims the Critic can check one by one.
+    """
+    if (
+        feedback is None
+        or match_count is not None
+        or not isinstance(output, StructuredWriterLLMResponse)
+        or output.direct_answer is None
+        or not any(
+            verdict.claim_index == 0 and verdict.support in _PROBLEM_SUPPORT
+            for verdict in feedback.claim_verdicts
+        )
+    ):
+        return output
+    try:
+        return StructuredWriterLLMResponse.model_validate(
+            {**output.model_dump(), "direct_answer": None}
+        )
+    except ValueError:  # the direct answer was the only fact; keep the draft
+        return output
+
+
 def _materialize_writer_output(
     output: WriterGenerationResult,
     package: EvidencePackage,
@@ -1450,6 +1486,9 @@ async def _writer_node_impl(state: GraphState) -> dict:
             revision_feedback,
             **model_kwargs,
         )
+        generated_output = _drop_flagged_direct_answer(
+            generated_output, revision_feedback, match_count
+        )
         if not generated_output.evidence_sufficient:
             return _safe_delta(
                 draft_response=INSUFFICIENT_EVIDENCE_RESPONSE,
@@ -1483,6 +1522,9 @@ async def _writer_node_impl(state: GraphState) -> dict:
                 package,
                 revision_feedback,
                 **model_kwargs,
+            )
+            generated_output = _drop_flagged_direct_answer(
+                generated_output, revision_feedback, match_count
             )
             if not generated_output.evidence_sufficient:
                 return _safe_delta(
@@ -1524,11 +1566,15 @@ async def _writer_node_impl(state: GraphState) -> dict:
                         "Writer output failed validation; attempting one bounded "
                         "structured format recovery."
                     )
-                    generated_output = recovered_output = await _recover_writer_format(
-                        state["user_query"],
-                        package,
+                    generated_output = recovered_output = _drop_flagged_direct_answer(
+                        await _recover_writer_format(
+                            state["user_query"],
+                            package,
+                            revision_feedback,
+                            **model_kwargs,
+                        ),
                         revision_feedback,
-                        **model_kwargs,
+                        match_count,
                     )
                     output, render_contract_version = _materialize_writer_output(
                         recovered_output,
